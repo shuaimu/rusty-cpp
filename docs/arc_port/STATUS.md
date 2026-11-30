@@ -100,6 +100,64 @@ What guards the block-freeing paths:
   `Arc<dyn Any>` or `UniqueArc` beyond new_in / downgrade / into_arc /
   drop.
 
+### Known open items
+
+Found by a review of this port and not repaired on this branch. The evidence
+is the review's probes unless a line says otherwise.
+
+- **ThreadSanitizer cannot see the acquire fences.** sync.rs's `acquire!(x)`
+  is spelled `rusty::sync::atomic::fence(Acquire)` (six sites:
+  arc_port.cppm:3788, 3800, 3962, 4150, 4534, 4862). The placement is right
+  for ordinary builds, but TSan does not model fences, and sync.rs itself
+  switches to `x.load(Acquire)` under `cfg(sanitize = "thread")`. With LLVM
+  22.1.8 TSan, every cross-thread last drop reports a data race (2 warnings
+  in the last-drop probe, 5 in the threaded one, on libstdc++ and libc++);
+  the same code with acquire loads instead of the fences reports 0, and
+  making the release decrements Relaxed turns it red again. No in-tree test
+  runs arc_port under TSan, and the ASan accounting test still passes with
+  `into_inner`'s decrement made Relaxed.
+- **`make_mut` with only Weaks outstanding is not exception-safe.** After the
+  CAS sets strong 1 -> 0 it materializes the implicit `_weak` (sync.rs's
+  order) and only then move-constructs the value into the fresh Arc. sync.rs
+  copies bytes, which cannot fail; the port's move can throw. If it does,
+  unwinding drops `_weak` while the Arc still points at the block with
+  strong 0: the last other Weak frees the block, and the Arc's destructor
+  then runs `fetch_sub` on freed memory (ASan: heap-use-after-free in
+  `Atomic::fetch_sub` from `~Arc`). rc_port builds the fresh Rc first and is
+  not affected.
+- **`into_inner`'s `None` path leaks one allocator instance**, as sync.rs's
+  ManuallyDrop does: allocator instances left over equal the number of `None`
+  results (1 single-threaded; 2800 after 400 eight-thread rounds). The
+  identical inherited leak in `make_mut` was fixed here; this one is not, and
+  the accounting test does not count it.
+- **`Weak::upgrade`'s overflow check aborts instead of unwinding.**
+  `checked_increment` throws `std::logic_error("Arc counter overflow")`
+  inside `Atomic::try_update` / `fetch_update`, which are `noexcept`
+  (include/rusty/sync/atomic.hpp), so the process terminates (exit 134).
+  sync.rs's `assert!` panics, which unwinds.
+- **Entry points that do not compile when instantiated** (one
+  `-fsyntax-only` probe each, both standard libraries):
+  `UniqueArc::unwrap` and therefore `UniqueArc::map` ("no viable conversion
+  from UniqueArc<V> to V"), `Arc::from(Box<T>)` ("use of undeclared
+  identifier 'size_of_val'"), `Arc::new_cyclic` and `new_uninit`. The list
+  above calls the last two "not instantiated" and `from(Box)` untested.
+- **The textual drop-path check misses memory-order and count damage**:
+  `upgrade` without its `n == 0` check, `upgrade`'s CAS made Relaxed,
+  `into_inner`'s decrement made Relaxed and `make_mut` destroying the
+  allocator twice all pass `--check-drop-paths`. The ASan accounting test
+  catches the zero check and the double destroy, not the orderings.
+- **`arc_port.cppm` no longer regenerates from this tree** (measured on this
+  branch, rebased onto the rc fix): the transpiler there lowers sync.rs's
+  `let inner = if let Some(inner) = self.inner() { inner } else { return };`
+  as let-else (`auto&& _iflet_scrutinee0 = this->inner();
+  static_assert(..); if (!(_iflet_scrutinee0.is_some())) { return; }
+  decltype(auto) inner = ..`), while `check_drop_paths` still requires the
+  old form's `else { return; }` in `~Weak`. `regen_diff.sh arc_port` exits
+  3 with "Weak::drop: missing `else { return; }`", and the only differences
+  from the vendored file are those `~Weak` lines (7 only in the vendored
+  file, 4 only in the regeneration). The vendored file is this branch's,
+  unchanged.
+
 ## Pipeline summary
 
 | Stage | Status |
