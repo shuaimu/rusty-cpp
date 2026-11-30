@@ -11,6 +11,95 @@ pass against the transpiled body.
 The legacy bridge stub (`transpiled/arc_port/arc_port_stub.cppm` →
 hand-written `rusty::Arc<T>`) has been retired.
 
+## Regenerating, and what guards the drop paths
+
+`transpiled/arc_port/arc_port.cppm` must be exactly what the pipeline
+produces (`cmp` clean, 0/0 lines in regen_diff.sh's report):
+
+```bash
+cargo build --release -p rusty-cpp-transpiler      # target/release/rusty-cpp-transpiler
+TMPDIR=<scratch> bash docs/port_regen/regen_diff.sh arc_port --keep
+cp <scratch>/regen_arc_port.*/out/arc_port.cppm transpiled/arc_port/
+```
+
+Never hand-edit the vendored file. Before 1db369a2 the mutable deref shims
+(`T& operator*()`, `T* operator->()`, `get()`), the in-place `Arc::make`
+and `Weak`'s default constructor were edits to the vendored file
+(b00442e5, ae978d96); the 1db369a2 re-vendoring regenerated from
+transpiler + patcher and dropped them, and its `make` moved `T` again. They
+are patcher rules now, with required anchors.
+
+What guards the block-freeing paths:
+- a rule that must apply fails the patcher (exit 2) when its anchor is
+  missing (`PatchAnchorMissing`);
+- `check_drop_paths` fails it (exit 3) when `~Arc`, `drop_slow`, `~Weak`,
+  `~UniqueArc`, `~UniqueArcUninit`, `new_in`, `UniqueArc::new_in`,
+  `make_mut`, `try_unwrap`,
+  `into_inner` or `Weak::inner` lost what sync.rs requires: the
+  forgotten-flag and dangling early returns, the `fetch_sub(1, Release)`
+  and its test, the acquire fence, deallocation through the stored
+  allocator, no default-constructed allocator (the file may hold exactly
+  one `A{}`, in `Weak()`), no `is_dangling` stub;
+- `post_transpile_patch.py --check-drop-paths transpiled/arc_port` runs the
+  same check over the vendored file; `transpiler/tests/vendored_port_drop_paths.rs`
+  runs it in the cargo suite;
+- `tests/arc_port_alloc_accounting_test.cpp` counts blocks (a counting
+  allocator whose instances own a share of their ledger, a move-only
+  allocator, counting aligned `operator new`/`delete` for Global),
+  allocator instances and value drops, including clones, upgrades and drops
+  racing on four threads; `arc_port_alloc_accounting_asan_test` is the same
+  file under ASan/LSan, where the assignment-aliasing scenarios would be
+  heap-use-after-free. `gate.sh --with-cache` runs both.
+
+### What the audit against 1db369a2^ and sync.rs fixed
+
+- `is_dangling` was stubbed to `false`, so `Weak::new()` and a default Weak
+  were treated as live blocks: dropping one ran `fetch_sub` on address
+  `usize::MAX + 8` and crashed (measured: ASan SEGV in `Atomic::fetch_sub`).
+  It is rc.rs's `addr == usize::MAX` test now.
+- Default-constructed allocators: the patcher rewrote drop_slow's and
+  ~UniqueArc's temporary Weak, and every `rusty::clone(..alloc)` (clone,
+  downgrade, upgrade, Weak::clone, UniqueArc::downgrade) to `A{}`. A
+  stateful allocator's block was freed through a default instance.
+  drop_slow and ~UniqueArc now drop a guard that borrows the owner's
+  allocator, as sync.rs's `Weak<T, &A>` does, so dropping an Arc needs no
+  `A: Clone`; the clones are the transpiler's.
+- `acquire!(..)` (sync.rs's local macro) was emitted as
+  `// TODO: acquire!(...)`: ~Arc, ~Weak, try_unwrap and into_inner had no
+  acquire fence after the last release decrement. They have
+  `rusty::sync::atomic::fence(Acquire)` now.
+- `Weak::upgrade` did not compile (`Atomic::try_update`, Rust 1.95's name
+  for `fetch_update`, was missing from the runtime); the runtime has it.
+- `Arc::new_in`, `try_new_in` and `UniqueArc::new_in` spelled their Box
+  `Box<ArcInner<T>>` (Global) and called a `Box::into_unique` the runtime
+  lacks (so UniqueArc had no constructor that compiled); they allocate
+  through `alloc` now.
+- `make_mut` with only Weaks outstanding copied the value's bytes into the
+  fresh block (a relocation C++ does not have for a non-trivially-copyable
+  T) and never dropped the old Arc's allocator (sync.rs `ptr::write`s over
+  it). It move-constructs the value, destroys the moved-from one, and
+  destroys the old allocator before the write.
+- `~Weak` is sync.rs's body (the transpiler lowers the if-let-else-return
+  now); the patcher's hand-written replacement had no acquire fence.
+- `into_inner`, `into_raw_with_allocator`, `from_raw*`, `clone_from_ref_in`,
+  `try_new_in` and `try_clone_from_ref_in` did not compile when
+  instantiated (ManuallyDrop receivers, `byte_sub` on a raw pointer, the
+  UniqueArcUninit clone dance, the Global-typed Box); they take rc_port's
+  hand ports.
+- Assignment (`a = *a->next`) destroyed `*this` before reading the right
+  side; the transpiler now takes the right side first.
+
+### Not ported / not instantiated
+
+- The static-slice `Default` lanes (`Arc<str>`, `Arc<CStr>`, `Arc<[T]>`)
+  are no longer emitted as free functions; the patcher rule that stubbed them
+  finds nothing.
+- `Arc::from(&str)` / `from(String)` / `from(Vec<T>)`, `assume_init`,
+  `Arc::is::<U>()` stay stubbed (see the rules).
+- No test instantiates `Arc::new_cyclic`, `new_uninit*`, `Arc<[T]>`,
+  `Arc<dyn Any>` or `UniqueArc` beyond new_in / downgrade / into_arc /
+  drop.
+
 ## Pipeline summary
 
 | Stage | Status |
@@ -53,17 +142,13 @@ than as new runtime surface to implement. The patcher now codifies:
 - `ptr::from_ref(x)` → `(&x)`.
 - `Arc::is<U>()` and `assume_init` (Cluster A SFINAE `__TemplateArgs`)
   stubbed — smoke tests don't hit them.
-- `is_dangling(ptr)` rewritten to literal `false` (smoke tests
-  create real Arcs, never the dangling sentinel).
-- `~Weak()` body rewritten to a clean early-return-on-None pattern
-  (transpiler emits `_iflet_value0.emplace(return)` which doesn't
-  parse).
-- `Arc::downgrade()` body rewritten as a clean CAS loop
-  (transpiler emits a match-IIFE inside a `loop` where the Err
-  arm tries to construct `Weak` from a `size_t`).
-- `rusty::clone(this->alloc)` / `this_.alloc` / `other.alloc` →
-  `A{}` (Global has both `rusty::clone` and `arc_port::clone`
-  overloads visible — ambiguous).
+- (superseded, see above) `is_dangling(ptr)` rewritten to literal
+  `false`; it is the real sentinel test now.
+- (superseded) `~Weak()` body rewritten by the patcher; it is sync.rs's
+  body now.
+- (retired) `Arc::downgrade()` rewritten as a CAS loop; its anchor stopped
+  matching long ago and the transpiled body compiles.
+- (superseded) `rusty::clone(..alloc)` → `A{}`; the clones stay.
 - `rusty::Arc<T, A>` (two-template-arg leak from sync.rs) →
   `arc_port::Arc<T, A>` (single-arg `rusty::Arc<T>` left alone).
 - Orphan `// TODO orphan impl:` blocks wrapped in `#if 0`.
@@ -76,10 +161,13 @@ than as new runtime surface to implement. The patcher now codifies:
 ## What's not exercised yet
 
 The smoke test covers the refcount-bump paths (new_, clone,
-downgrade, weak_count, strong_count, Weak::clone). Untested:
+downgrade, weak_count, strong_count, Weak::clone); the accounting test
+covers upgrade, Weak::new, make, try_unwrap, into_inner, make_mut,
+into_raw / increment_strong_count, new_in, UniqueArc and threads. Untested:
 - `Arc::from(Box<T>)`, `Arc::from(Vec<T>)`, `Arc<[T]>` slice ctors
-- `Arc::make_mut` / `Arc::try_unwrap` / `Arc::get_mut`
+- `Arc::get_mut`
 - `Arc<dyn Any>` downcast
-- Cross-thread weak resurrection races
+- Cross-thread weak resurrection races beyond the accounting test's
+  four-thread clone / upgrade loop
 
 Extend the smoke test as those paths become useful.

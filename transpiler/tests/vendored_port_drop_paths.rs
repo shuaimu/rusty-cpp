@@ -45,3 +45,8 @@ fn check_port(port: &str) {
 fn rc_port_keeps_its_block_freeing_paths() {
     check_port("rc_port");
 }
+
+#[test]
+fn arc_port_keeps_its_block_freeing_paths() {
+    check_port("arc_port");
+}

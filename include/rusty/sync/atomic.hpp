@@ -217,6 +217,14 @@ public:
         }
     }
 
+    /// Rust 1.95's `try_update`, the new name of `fetch_update` (same
+    /// arguments and result). sync.rs's `Weak::upgrade` calls it.
+    template<typename F>
+    auto try_update(Ordering set_order, Ordering fetch_order, F&& f) const noexcept
+        -> rusty::Result<T, T> {
+        return fetch_update(set_order, fetch_order, std::forward<F>(f));
+    }
+
     template<typename U = T>
     requires std::is_pointer_v<U>
     U fetch_add(std::ptrdiff_t value, Ordering order = Ordering::SeqCst) const noexcept {

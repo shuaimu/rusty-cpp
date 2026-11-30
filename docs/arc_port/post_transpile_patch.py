@@ -10,6 +10,7 @@ for the punch list.
 
 Usage:
     python3 post_transpile_patch.py <cpp_out_dir>
+    python3 post_transpile_patch.py --check-drop-paths <patched_dir>   # read-only
 """
 
 import re
@@ -43,11 +44,14 @@ def patch_namespace_using_prefix(cpp_out: Path) -> int:
             "export module arc_port;\n\nimport vec_port.vec;  // patcher-injected for ::Vec\n",
             1)
 
-    # `is_dangling(ptr)` — Rust's `<*const T>::is_dangling` checks
-    # against the dangling-sentinel value. We don't surface this on
-    # rusty::ptr. Rewrite call sites to literal `false` (smoke tests
-    # create real Arcs, never the dangling sentinel). Use balanced
-    # paren walk so we don't get fooled by nested calls.
+    # `is_dangling(ptr)` — rc.rs's `pub(crate) fn is_dangling(ptr) -> bool {
+    # ptr.cast::<()>().addr() == usize::MAX }`, which sync.rs imports from
+    # `crate::rc` (not vendored here): the sentinel `Weak::new()` points at.
+    # Rewrite each call site to that comparison. (This rule used to write a
+    # literal `false`, so a `Weak::new()` / default Weak was treated as a
+    # live block: dropping one ran `fetch_sub` at address usize::MAX + 8 and
+    # crashed.) Use balanced paren walk so we don't get fooled by nested
+    # calls.
     def _rewrite_is_dangling(text_in: str) -> str:
         out = []
         i = 0
@@ -73,7 +77,8 @@ def patch_namespace_using_prefix(cpp_out: Path) -> int:
                 elif ch == ')':
                     depth -= 1
                 k += 1
-            out.append("false /* patcher: is_dangling stubbed */")
+            arg = text_in[j + len(marker):k - 1]
+            out.append(f"(reinterpret_cast<std::uintptr_t>({arg}) == std::numeric_limits<std::uintptr_t>::max())")
             i = k
         return "".join(out)
     text = _rewrite_is_dangling(text)
@@ -315,31 +320,16 @@ def patch_arc_specific(cpp_out: Path) -> int:
         r"auto x = rusty::Box<ArcInner<T>>::\1(",
         text)
 
-    # `Weak<T, A>(this->ptr, &this->alloc)` — the `Weak` ctor takes
-    # `A` by value, but transpiler emitted `&` (Rust borrow). Replace
-    # with `A{}` (works for stateless `Global`). Mirrors rc_port.
-    text = re.sub(
-        r"arc_port::Weak<T,\s*A>\(this->ptr,\s*&this->alloc\)",
-        "arc_port::Weak<T, A>(this->ptr, A{})",
-        text)
-    text = re.sub(
-        r"Weak<T,\s*A>\(this->ptr,\s*&this->alloc\)",
-        "Weak<T, A>(this->ptr, A{})",
-        text)
-
-    # `rusty::clone(this->alloc)` / `this_.alloc` / `other.alloc` — on
-    # `Global`, both `rusty::clone` (free template) and `arc_port::clone`
-    # (file-scope `using rusty::clone;` brings two into the same name)
-    # match, so the call is ambiguous. Substitute `A{}` directly.
-    text = re.sub(
-        r"rusty::clone\(this->alloc\)",
-        "A{}", text)
-    text = re.sub(
-        r"rusty::clone\(this_\.alloc\)",
-        "A{}", text)
-    text = re.sub(
-        r"rusty::clone\(other\.alloc\)",
-        "A{}", text)
+    # The allocator is NOT replaced by a default-constructed `A{}` any more.
+    # These rules used to turn drop_slow's / ~UniqueArc's temporary
+    # `Weak<T, A>(this->ptr, &this->alloc)` and every
+    # `rusty::clone(this->alloc)` / `rusty::clone(this_.alloc)` /
+    # `rusty::clone(other.alloc)` into `A{}` (rusty::clone was ambiguous on
+    # Global then; it no longer is): a stateful allocator's block was freed
+    # through a default instance, and clone / downgrade / upgrade /
+    # Weak::clone / UniqueArc::downgrade handed out default allocators.
+    # The clones stay as the transpiler emits them; drop_slow and ~UniqueArc
+    # are rewritten by patch_arc_drop_paths below.
 
     # `NonZeroUsize::MAX` — same as rc_port. Our NonZero<T> doesn't
     # expose MAX; construct from numeric_limits.
@@ -410,89 +400,22 @@ def patch_arc_specific(cpp_out: Path) -> int:
         r"(?:Unique)?Arc<typename __TemplateArgs<T>::arg_0,\s*A>\s+assume_init\(\)\s*",
         "/* patcher: assume_init method deleted (Cluster A SFINAE) */")
 
-    # `~Weak() noexcept(false)` body: if-let with bare `return` in
-    # else-branch becomes `_iflet_value0.emplace(return)` which is
-    # invalid. Replace the whole destructor with an early-return-on-
-    # None pattern that preserves the weak-count decrement + dealloc.
-    def _rewrite_weak_dtor(text_in: str) -> str:
-        marker = "~Weak() noexcept(false) {"
-        idx = text_in.find(marker)
-        if idx == -1:
-            return text_in
-        # Find leading indent.
-        line_start = text_in.rfind("\n", 0, idx) + 1
-        indent = text_in[line_start:idx]
-        # Find the matching `}` for this destructor.
-        depth = 1
-        k = idx + len(marker)
-        while k < len(text_in) and depth > 0:
-            ch = text_in[k]
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-            k += 1
-        replacement = (
-            f"~Weak() noexcept(false) {{\n"
-            f"{indent}    if (_rusty_forgotten) {{ return; }}\n"
-            f"{indent}    auto&& _scrutinee = this->inner();\n"
-            f"{indent}    if (!_scrutinee.is_some()) {{ return; }}\n"
-            f"{indent}    auto&& inner = _scrutinee.unwrap();\n"
-            f"{indent}    if (inner.weak.fetch_sub(1, rusty::sync::atomic::Ordering::Release) == 1) {{\n"
-            f"{indent}        if (reinterpret_cast<std::uintptr_t>(rusty::as_ptr(this->ptr)) == reinterpret_cast<std::uintptr_t>(&STATIC_INNER_SLICE.inner)) {{\n"
-            f"{indent}            throw std::logic_error(\"Arc/Weaks backed by a static should never be deallocated.\");\n"
-            f"{indent}        }}\n"
-            f"{indent}        auto __layout = Layout::for_value<std::remove_cvref_t<decltype(*rusty::as_ptr(this->ptr))>>();\n"
-            f"{indent}        this->alloc.deallocate(this->ptr.cast(), std::move(__layout));\n"
-            f"{indent}    }}\n"
-            f"{indent}}}"
-        )
-        return text_in[:idx] + replacement + text_in[k:]
-    text = _rewrite_weak_dtor(text)
+    # `~Weak()` is sync.rs's own body: the transpiler lowers
+    # `let inner = if let Some(inner) = self.inner() { inner } else { return };`
+    # as a statement now (it used to emit `_iflet_value0.emplace(return)`,
+    # and this patcher replaced the whole destructor). Its `acquire!` and
+    # `Layout::for_value_raw` are handled by the rules around it.
 
-    # `Arc::downgrade` body: transpiler lowers a `match cmpxchg { Err(old)
-    # => cur = old, Ok(_) => return Weak{...} }` inside `loop { }` as
-    # if the match were expression-valued — emits
-    # `_match_value.emplace(std::move(cur = old))` which can't
-    # construct a `Weak<T,A>` from a size_t. Replace the whole body
-    # with a clean CAS loop.
-    def _rewrite_downgrade(text_in: str) -> str:
-        marker = "static arc_port::Weak<T, A> downgrade(const Arc<T, A>& this_) {"
-        idx = text_in.find(marker)
-        if idx == -1:
-            return text_in
-        line_start = text_in.rfind("\n", 0, idx) + 1
-        indent = text_in[line_start:idx]
-        depth = 1
-        k = idx + len(marker)
-        while k < len(text_in) and depth > 0:
-            ch = text_in[k]
-            if ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-            k += 1
-        replacement = (
-            f"static arc_port::Weak<T, A> downgrade(const Arc<T, A>& this_) {{\n"
-            f"{indent}    auto cur = this_.inner().weak.load(rusty::sync::atomic::Ordering::Relaxed);\n"
-            f"{indent}    while (true) {{\n"
-            f"{indent}        if (cur == std::numeric_limits<size_t>::max()) {{\n"
-            f"{indent}            cur = this_.inner().weak.load(rusty::sync::atomic::Ordering::Relaxed);\n"
-            f"{indent}            continue;\n"
-            f"{indent}        }}\n"
-            f"{indent}        auto __res = this_.inner().weak.compare_exchange_weak(\n"
-            f"{indent}            std::move(cur), cur + 1,\n"
-            f"{indent}            rusty::sync::atomic::Ordering::Acquire,\n"
-            f"{indent}            rusty::sync::atomic::Ordering::Relaxed);\n"
-            f"{indent}        if (__res.is_ok()) {{\n"
-            f"{indent}            return arc_port::Weak<T, A>(this_.ptr, A{{}});\n"
-            f"{indent}        }}\n"
-            f"{indent}        cur = __res.unwrap_err();\n"
-            f"{indent}    }}\n"
-            f"{indent}}}"
-        )
-        return text_in[:idx] + replacement + text_in[k:]
-    text = _rewrite_downgrade(text)
+    # `acquire!(x)` — sync.rs's local macro, `atomic::fence(Acquire)` (an
+    # acquire load of `x` under ThreadSanitizer). The transpiler does not
+    # expand it and leaves `// TODO: acquire!(...)`, so the last
+    # `fetch_sub(1, Release)` in ~Arc / ~Weak / into_inner and try_unwrap's
+    # CAS had no acquire edge: the thread that destroys the value or frees
+    # the block need not see the other threads' writes (x86's locked RMW
+    # hides it; aarch64 does not).
+    text = text.replace(
+        "// TODO: acquire!(...)",
+        "rusty::sync::atomic::fence(rusty::sync::atomic::Ordering::Acquire);  // sync.rs: acquire!(..)")
 
     # `ptr::slice_from_raw_parts_mut` → `rusty::from_raw_parts_mut`.
     text = re.sub(
@@ -605,40 +528,405 @@ def patch_arc_specific(cpp_out: Path) -> int:
     return 0
 
 
-def patch_arc_ergonomic_shims(cpp_out: Path) -> int:
-    """Inject `make(args...)` factory + `operator->` into the transpiled
-    `Arc<T, A>` struct body so user-facing API matches the hand-written
-    `include/rusty/arc.hpp` shape:
-      - `Arc<T>::make(args...)` — variadic in-place construct (wraps `new_`)
-      - `arc->method()` — shared access via Deref (matches existing `*arc`)
+class PatchAnchorMissing(Exception):
+    """A rule that MUST apply found nothing to apply to. A silent no-op is how
+    the hand fixes were lost before: the 1db369a2 re-vendoring dropped the
+    mutable deref shims, the in-place `make` and Weak's default constructor,
+    which had been edits to the vendored file, not rules."""
 
-    Note: `const T& operator*() const` already exists in the transpiled
-    body (via `this->inner().data`), so we only add `operator->()` and
-    use the same access path for consistency.
 
-    Anchor: `    static Arc<T> new_(T data) {` — first user-facing
-    factory. Insert shims immediately before. Idempotent via sentinel."""
+def _replace_fn_body(text: str, sig_re: str, new_body: str, close: str) -> tuple[str, bool]:
+    """Replace the body of the function whose signature LINE matches sig_re
+    (multiline regex, the line ends with `{`). `close` is the line that ends
+    the function (`    }` for an in-class member, `}` for an out-of-line
+    definition). Idempotent when new_body is already there."""
+    m = re.search(sig_re, text, flags=re.M)
+    if not m:
+        return text, False
+    start = m.end()
+    end = text.find("\n" + close + "\n", start)
+    if end == -1:
+        return text, False
+    current = text[start + 1:end + 1]
+    if current == new_body:
+        return text, False
+    return text[:start + 1] + new_body + text[end + 1:], True
+
+
+def _require_fn_body(text: str, sig_re: str, new_body: str, close: str, name: str) -> str:
+    if not re.search(sig_re, text, flags=re.M):
+        raise PatchAnchorMissing(f"{name}: signature not found: {sig_re}")
+    text, _ = _replace_fn_body(text, sig_re, new_body, close)
+    return text
+
+
+def _require_replace(text: str, old: str, new: str, name: str) -> str:
+    """Replace the one occurrence of `old` by `new`; already applied is fine."""
+    if old not in text and new in text:
+        return text
+    if text.count(old) != 1:
+        raise PatchAnchorMissing(
+            f"{name}: expected one occurrence, found {text.count(old)}: {old.strip()[:100]}")
+    return text.replace(old, new, 1)
+
+
+# sync.rs's `Weak { ptr: self.ptr, alloc: &self.alloc }` in Arc::drop_slow and
+# `impl Drop for UniqueArc`: a `Weak<T, &A>` that BORROWS the allocator and,
+# going out of scope (also while T's destructor unwinds), drops the implicit
+# weak reference and frees the block when it was the last one. The port's
+# `Weak<T, A>` owns its allocator, so a temporary one needs a clone (A: Clone,
+# which these drops do not require) or a default-constructed allocator (the
+# wrong one; this patcher used to pass that). The guard is that borrowed
+# Weak's drop, through the owner's own allocator.
+def _borrowed_weak_guard(owner: str, value_field: str) -> str:
+    return (
+        "        struct BorrowedWeak {\n"
+        f"            {owner}& owner;\n"
+        "            ~BorrowedWeak() noexcept(false) {\n"
+        "                auto& inner = *rusty::as_ptr(owner.ptr);\n"
+        "                if (inner.weak.fetch_sub(1, rusty::sync::atomic::Ordering::Release) == 1) {\n"
+        "                    rusty::sync::atomic::fence(rusty::sync::atomic::Ordering::Acquire);  // sync.rs: acquire!(inner.weak)\n"
+        "                    rusty::deref_call(owner.alloc, rusty::detail::__mdisp_deallocate{}, rusty::ptr::cast(owner.ptr), Layout::for_value(inner));\n"
+        "                }\n"
+        "            }\n"
+        "        };\n"
+        "        const BorrowedWeak _weak{*this};\n"
+        "        // @unsafe\n"
+        "        {\n"
+        f"            rusty::ptr::drop_in_place(&(*rusty::as_ptr(this->ptr)).{value_field});\n"
+        "        }\n"
+    )
+
+
+ARC_DROP_SLOW_BODY = _borrowed_weak_guard("Arc", "data")
+UNIQUE_ARC_DROP_BODY = "        if (_rusty_forgotten) { return; }\n" + _borrowed_weak_guard("UniqueArc", "data")
+
+ARC_NEW_IN_BODY = """        // Port: sync.rs boxes the ArcInner with `Box::new_in(ArcInner { .. },
+        // alloc)` and takes it apart with `Box::into_unique`. The emitter
+        // spells that Box `Box<ArcInner<T>>` (Global) where Rust infers
+        // `Box<ArcInner<T>, A>`, and the port Box has no into_unique, so the
+        // ArcInner is allocated through `alloc` directly, as Box::new_in
+        // would, and the Arc keeps `alloc`: the last Weak frees through it.
+        constexpr auto layout = rusty::alloc::Layout::for_value<ArcInner<T>>();
+        auto mem = alloc.allocate(layout);
+        if (mem.is_err()) {
+            rusty::alloc::handle_alloc_error(layout);
+        }
+        auto* inner = ::new (static_cast<void*>(std::move(mem).unwrap().as_ptr())) ArcInner<T>{.strong = rusty::sync::atomic::AtomicUsize::new_(1), .weak = rusty::sync::atomic::AtomicUsize::new_(1), .data = std::move(data)};
+        // @unsafe
+        {
+            return Arc<T, A>::from_inner_in(rusty::ptr::NonNull<ArcInner<T>>::new_unchecked(inner), std::move(alloc));
+        }
+"""
+
+ARC_MAKE_MUT_BODY = """    Arc<T, A>* this_shadow1 = &this_;
+    if (((*this_shadow1)).inner().strong.compare_exchange(1, 0, rusty::sync::atomic::Ordering::Acquire, rusty::sync::atomic::Ordering::Relaxed).is_err()) {
+        // Other Arcs: clone the value into a fresh allocation from a clone
+        // of the same allocator (sync.rs: clone_from_ref_in(&**this,
+        // this.alloc.clone())).
+        *this_shadow1 = Arc<T, A>::clone_from_ref_in(rusty::detail::deref_if_pointer_like(*this_shadow1), rusty::clone((*this_shadow1).alloc));
+    } else if (((*this_shadow1)).inner().weak.load(rusty::sync::atomic::Ordering::Relaxed) != 1) {
+        // sync.rs: the strong count is already 0 (the CAS above); only Weaks
+        // share the block. `_weak` is this Arc's implicit weak reference; it
+        // frees the old block if no other Weak is left.
+        const auto _weak = Weak<T, A>((*this_shadow1).ptr, rusty::clone((*this_shadow1).alloc));
+        // Port: sync.rs copies the value's bytes into a fresh allocation
+        // (UniqueArcUninit + a byte copy), a relocation C++ does not have for
+        // a non-trivially-copyable T. Move-construct the value into a fresh
+        // Arc from a clone of the same allocator and destroy the moved-from
+        // value in place: it is destroyed exactly once.
+        ArcInner<T>* old = rusty::as_ptr((*this_shadow1).ptr);
+        Arc<T, A> fresh = Arc<T, A>::new_in(std::move(old->data), rusty::clone((*this_shadow1).alloc));
+        // @unsafe
+        {
+            rusty::ptr::drop_in_place(&old->data);
+            // sync.rs's `ptr::write(this, ..)` never drops the old Arc's
+            // allocator; destroy it, then write the fresh Arc over the dead
+            // object (an allocator instance leak otherwise).
+            std::destroy_at(std::addressof((*this_shadow1).alloc));
+            rusty::ptr::write_(*this_shadow1, std::move(fresh));
+        }
+    } else {
+        // The only reference of either kind: bump the strong count back up.
+        ((*this_shadow1)).inner().strong.store(1, rusty::sync::atomic::Ordering::Release);
+    }
+    // @unsafe
+    {
+        return Arc<T, A>::get_mut_unchecked((*this_shadow1));
+    }
+"""
+
+ARC_TRY_NEW_IN_BODY = """        // Port: as new_in, through `alloc` directly (the emitted
+        // `Box<ArcInner<T>>::try_new_in` + `Box::into_unique` is Global-typed
+        // and the port Box has no into_unique).
+        constexpr auto layout = rusty::alloc::Layout::for_value<ArcInner<T>>();
+        auto mem = alloc.allocate(layout);
+        if (mem.is_err()) {
+            return rusty::Result<Arc<T, A>, rusty::alloc::AllocError>::Err(rusty::alloc::AllocError{});
+        }
+        auto* inner = ::new (static_cast<void*>(std::move(mem).unwrap().as_ptr())) ArcInner<T>{.strong = rusty::sync::atomic::AtomicUsize::new_(1), .weak = rusty::sync::atomic::AtomicUsize::new_(1), .data = std::move(data)};
+        return rusty::Result<Arc<T, A>, rusty::alloc::AllocError>::Ok(
+            Arc<T, A>::from_inner_in(rusty::ptr::NonNull<ArcInner<T>>::new_unchecked(inner), std::move(alloc)));
+"""
+
+UNIQUE_ARC_NEW_IN_BODY = """        // Port: as Arc::new_in, through `alloc` directly (the emitted
+        // `Box<ArcInner<T>>::new_in` + `Box::into_unique` is Global-typed and
+        // the port Box has no into_unique). sync.rs: strong 0 (unique), weak 1
+        // (the UniqueArc's own, so the block outlives its Weaks).
+        constexpr auto layout = rusty::alloc::Layout::for_value<ArcInner<T>>();
+        auto mem = alloc.allocate(layout);
+        if (mem.is_err()) {
+            rusty::alloc::handle_alloc_error(layout);
+        }
+        auto* inner = ::new (static_cast<void*>(std::move(mem).unwrap().as_ptr())) ArcInner<T>{.strong = rusty::sync::atomic::AtomicUsize::new_(0), .weak = rusty::sync::atomic::AtomicUsize::new_(1), .data = std::move(data)};
+        return UniqueArc<T, A>(rusty::ptr::NonNull<ArcInner<T>>::new_unchecked(inner), rusty::PhantomData<ArcInner<T>>{}, rusty::PhantomData<std::add_pointer_t<T>>{}, std::move(alloc));
+"""
+
+ARC_CLONE_FROM_REF_IN_BODY = """    // Port: Clone::clone is copy construction; the UniqueArcUninit /
+    // clone_to_uninit byte dance does not compile in the port (as rc_port's).
+    return Arc<T, A>::new_in(T(value), std::move(alloc));
+"""
+ARC_TRY_CLONE_FROM_REF_IN_BODY = """    // Port: as clone_from_ref_in.
+    return Arc<T, A>::try_new_in(T(value), std::move(alloc));
+"""
+
+
+def patch_arc_drop_paths(cpp_out: Path) -> int:
+    """Hand ports: drop_slow / ~UniqueArc (the borrowed-allocator guard);
+    new_in / try_new_in / UniqueArc::new_in (through the owner's own
+    allocator); make_mut (move,
+    not a byte copy, and no leaked allocator instance); clone_from_ref_in /
+    try_clone_from_ref_in (copy construction); data_offset; from_raw's and
+    data_ptr's address arithmetic; the ManuallyDrop derefs of into_inner /
+    into_raw_with_allocator. Each anchor is required."""
     path = cpp_out / ARC_FILE
     if not path.exists():
         return 0
     text = path.read_text()
-    sentinel = "// patcher: ergonomic shims (make / operator->)"
-    if sentinel in text:
+    original = text
+    text = _require_fn_body(text, r"^    void drop_slow\(\) \{$", ARC_DROP_SLOW_BODY, "    }", "Arc::drop_slow")
+    text = _require_fn_body(text, r"^    ~UniqueArc\(\) noexcept\(false\) \{$", UNIQUE_ARC_DROP_BODY, "    }", "~UniqueArc")
+    text = _require_fn_body(text, r"^    static Arc<T, A> new_in\(T data, A alloc\) \{$", ARC_NEW_IN_BODY, "    }", "Arc::new_in")
+    text = _require_fn_body(text, r"^    static rusty::Result<Arc<T, A>, rusty::alloc::AllocError> try_new_in\(T data, A alloc\) \{$",
+                            ARC_TRY_NEW_IN_BODY, "    }", "Arc::try_new_in")
+    text = _require_fn_body(text, r"^    static UniqueArc<T, A> new_in\(T data, A alloc\) \{$",
+                            UNIQUE_ARC_NEW_IN_BODY, "    }", "UniqueArc::new_in")
+    # make_mut / clone_from_ref_in / try_clone_from_ref_in are defined out
+    # of line.
+    text = _require_fn_body(text, r"^T& Arc<T, A>::make_mut\(Arc<T, A>& this_\) \{$",
+                            ARC_MAKE_MUT_BODY, "}", "Arc::make_mut")
+    text = _require_fn_body(text, r"^Arc<T, A> Arc<T, A>::clone_from_ref_in\(const T& value, A alloc\) \{$",
+                            ARC_CLONE_FROM_REF_IN_BODY, "}", "Arc::clone_from_ref_in")
+    text = _require_fn_body(text, r"^rusty::Result<Arc<T, A>, rusty::alloc::AllocError> Arc<T, A>::try_clone_from_ref_in\(const T& value, A alloc\) \{$",
+                            ARC_TRY_CLONE_FROM_REF_IN_BODY, "}", "Arc::try_clone_from_ref_in")
+    # data_offset<T>: T is sized here, the value's offset inside ArcInner<T>
+    # (the transpiled Alignment::of_val_raw route is an intrinsic the port
+    # lacks; rc_port's rule).
+    text = _require_fn_body(text, r"^size_t data_offset\(std::add_pointer_t<std::add_const_t<T>> ptr\) \{$",
+                            "    // Port: T is always sized here — the value's offset inside ArcInner<T>.\n"
+                            "    (void)ptr;\n"
+                            "    return offsetof(ArcInner<T>, data);\n", "}", "data_offset")
+    # from_raw*: `ptr.byte_sub(offset)` / UniqueArcUninit::data_ptr's
+    # `byte_add` on a raw pointer are address arithmetic (rc_port's rules).
+    text = re.sub(
+        r"rusty::detail::ptr_cast<std::add_pointer_t<ArcInner<T>>>\(ptr->byte_sub\(std::move\(offset\)\)\)",
+        "reinterpret_cast<std::add_pointer_t<ArcInner<T>>>(reinterpret_cast<std::uintptr_t>(ptr) - offset)",
+        text)
+    text = text.replace(
+        "rusty::detail::ptr_cast<std::add_pointer_t<T>>(rusty::as_ptr(this->ptr)->byte_add(std::move(offset)))",
+        "reinterpret_cast<std::add_pointer_t<T>>(reinterpret_cast<std::uintptr_t>(rusty::as_ptr(this->ptr)) + offset)")
+    # `NonNull::as_ptr(x)` emitted as a static call of the member.
+    text = re.sub(
+        r"std::remove_cvref_t<decltype\(\(([A-Za-z_][\w.>-]*)\)\)>::as_ptr\(\1\)",
+        r"\1.as_ptr()",
+        text)
+    # into_inner / into_raw_with_allocator: rust's method-call autoderef and
+    # deref coercion through the ManuallyDrop shadow; the emitter passes or
+    # calls on the ManuallyDrop itself (transpiler follow-up, as rc_port's).
+    text = _require_replace(text,
+        "        if (this_shadow1.inner().strong.fetch_sub(1, rusty::sync::atomic::Ordering::Release) != 1) {\n",
+        "        if ((*this_shadow1).inner().strong.fetch_sub(1, rusty::sync::atomic::Ordering::Release) != 1) {\n",
+        "Arc::into_inner: ManuallyDrop receiver")
+    text = _require_replace(text,
+        "        auto inner = rusty::ptr::read(&Arc<T, A>::get_mut_unchecked(this_shadow1));\n",
+        "        auto inner = rusty::ptr::read(&Arc<T, A>::get_mut_unchecked(*this_shadow1));\n",
+        "Arc::into_inner: ManuallyDrop argument")
+    text = _require_replace(text,
+        "        auto ptr_shadow1 = Arc<T, A>::as_ptr(this_shadow1);\n",
+        "        auto ptr_shadow1 = Arc<T, A>::as_ptr(*this_shadow1);\n",
+        "Arc::into_raw_with_allocator: ManuallyDrop argument")
+    if text != original:
+        path.write_text(text)
+        return 1
+    return 0
+
+
+def patch_arc_ergonomic_shims(cpp_out: Path) -> int:
+    """Hand-written-Arc compatibility (`include/rusty/arc.hpp`'s shape), for
+    consumers (mako rrr, ported transaction protocols):
+      - `Arc<T>::make(args...)` constructs T IN PLACE inside the ArcInner
+        allocation (ae978d96), so T need not be movable; `Arc::new_(T)`
+        moves its argument in;
+      - `arc->m`, `*arc`, `arc.get()`, mutable and const (b00442e5). Rust's
+        Arc gives shared access only; the mutable ones are @unsafe: they
+        break Rust's aliasing rules when several Arcs share the value, as
+        the hand-written Arc did;
+      - `Weak<T> w{};` == `Weak::new()` (b00442e5), the dangling sentinel.
+    The 1db369a2 re-vendoring dropped all of these except the const
+    `operator->` (they were edits to the vendored file, not rules) and put
+    back a `make` that moves. Anchors are required (PatchAnchorMissing)."""
+    path = cpp_out / ARC_FILE
+    if not path.exists():
         return 0
-    anchor = "    static Arc<T> new_(T data) {"
-    if anchor not in text:
-        return 0
-    shims = (
-        "    " + sentinel + "\n"
-        "    template<typename... Args>\n"
-        "    static Arc<T, A> make(Args&&... args) {\n"
-        "        return Arc<T, A>::new_(T(std::forward<Args>(args)...));\n"
-        "    }\n"
-        "    const T* operator->() const { return &this->inner().data; }\n"
-        "\n"
+    text = path.read_text()
+    original = text
+    sentinel = "    // patcher: ergonomic shims (make / operator-> / get)\n"
+    if sentinel not in text:
+        anchor = "    static Arc<T> new_(T data) {\n"
+        shims = (
+            sentinel
+            + "    template<typename... Args>\n"
+            "    static Arc<T, A> make(Args&&... args) {\n"
+            "        return Arc<T, A>::from_inner(rusty::from_into<rusty::ptr::NonNull<ArcInner<T>>>((rusty::Box<ArcInner<T>>::emplace_with([&] { return ArcInner<T>{.strong = rusty::sync::atomic::AtomicUsize::new_(1), .weak = rusty::sync::atomic::AtomicUsize::new_(1), .data = T(std::forward<Args>(args)...)}; })).leak()));\n"
+            "    }\n"
+            "    const T* operator->() const { return &this->inner().data; }\n"
+            "    T* operator->() { return const_cast<T*>(&this->inner().data); }\n"
+            "    T& operator*() { return const_cast<T&>(this->inner().data); }\n"
+            "    T* get() { return const_cast<T*>(&this->inner().data); }\n"
+            "    const T* get() const { return &this->inner().data; }\n"
+            "\n"
+        )
+        text = _require_replace(text, anchor, shims + anchor, "Arc shims")
+    weak_ctor = (
+        "    // Port (hand-written-Weak compatibility, b00442e5; lost by the\n"
+        "    // 1db369a2 re-vendoring): a default-constructed Weak is\n"
+        "    // `Weak::new()`, the dangling sentinel that never upgrades and frees\n"
+        "    // nothing. C++ consumers declare `Weak<T> w{};`.\n"
+        "    Weak() requires std::is_default_constructible_v<A>\n"
+        "        : Weak(rusty::ptr::NonNull<ArcInner<T>>::without_provenance(rusty::num::NonZero<size_t>(std::numeric_limits<size_t>::max())), A{}) {}\n"
     )
-    path.write_text(text.replace(anchor, shims + anchor, 1))
-    return 1
+    if weak_ctor not in text:
+        anchor = "    static constexpr Weak<T> new_() {\n"
+        text = _require_replace(text, anchor, weak_ctor + anchor, "Weak default constructor")
+    if text != original:
+        path.write_text(text)
+        return 1
+    return 0
+
+
+# The paths that free an ArcInner block, and what each must still contain
+# after transpiling + patching (sync.rs's `impl Drop for Arc / Weak /
+# UniqueArc / UniqueArcUninit` and `Arc::drop_slow`). A rule or transpiler
+# change that strips one fails the regeneration (exit 3), and
+# transpiler/tests/vendored_port_drop_paths.rs runs the same check over the
+# vendored file (`--check-drop-paths`).
+DEFAULT_ALLOCATOR = r"(?<![\w:])A\{\}"
+ACQUIRE = "rusty::sync::atomic::fence(rusty::sync::atomic::Ordering::Acquire);"
+DROP_PATH_REQUIREMENTS = [
+    ("Arc::drop", "    ~Arc() noexcept(false) {", [
+        "if (_rusty_forgotten) { return; }",
+        "strong.fetch_sub(1, rusty::sync::atomic::Ordering::Release) != 1",
+        ACQUIRE,
+        "this->drop_slow();",
+    ], [r"TODO: acquire"]),
+    ("Arc::drop_slow", "    void drop_slow() {", [
+        "inner.weak.fetch_sub(1, rusty::sync::atomic::Ordering::Release) == 1",
+        ACQUIRE,
+        "rusty::deref_call(owner.alloc, rusty::detail::__mdisp_deallocate{}",
+        "const BorrowedWeak _weak{*this};",
+        "rusty::ptr::drop_in_place(&(*rusty::as_ptr(this->ptr)).data);",
+    ], [DEFAULT_ALLOCATOR, r"rusty::clone\(this->alloc\)"]),
+    ("Weak::drop", "    ~Weak() noexcept(false) {", [
+        "if (_rusty_forgotten) { return; }",
+        "else { return; }",                    # a dangling Weak::new() has no block
+        "fetch_sub(1, rusty::sync::atomic::Ordering::Release)",
+        "== 1",
+        ACQUIRE,
+        "rusty::deref_call(this->alloc, rusty::detail::__mdisp_deallocate{}",
+    ], [r"emplace\(return\)", r"TODO: acquire"]),
+    ("UniqueArc::drop", "    ~UniqueArc() noexcept(false) {", [
+        "if (_rusty_forgotten) { return; }",
+        "inner.weak.fetch_sub(1, rusty::sync::atomic::Ordering::Release) == 1",
+        ACQUIRE,
+        "rusty::deref_call(owner.alloc, rusty::detail::__mdisp_deallocate{}",
+        "rusty::ptr::drop_in_place(&(*rusty::as_ptr(this->ptr)).data);",
+    ], [DEFAULT_ALLOCATOR, r"rusty::clone\(this->alloc\)"]),
+    ("UniqueArcUninit::drop", "    ~UniqueArcUninit() noexcept(false) {", [
+        "if (_rusty_forgotten) { return; }",
+        "__mdisp_deallocate",
+    ], []),
+    ("Arc::new_in", "    static Arc<T, A> new_in(T data, A alloc) {", [
+        "alloc.allocate(layout)",
+        "std::move(alloc)",
+    ], [DEFAULT_ALLOCATOR]),
+    ("UniqueArc::new_in", "    static UniqueArc<T, A> new_in(T data, A alloc) {", [
+        "alloc.allocate(layout)",
+        "std::move(alloc)",
+    ], [DEFAULT_ALLOCATOR]),
+    ("Arc::make_mut", "T& Arc<T, A>::make_mut(Arc<T, A>& this_) {", [
+        "std::move(old->data)",
+        "rusty::ptr::drop_in_place(&old->data);",
+        "std::destroy_at(std::addressof((*this_shadow1).alloc));",
+    ], [DEFAULT_ALLOCATOR, r"copy_nonoverlapping"]),
+    ("Arc::try_unwrap", "    static rusty::Result<T, Arc<T, A>> try_unwrap(Arc<T, A> this_) {", [
+        ACQUIRE,
+    ], [r"TODO: acquire"]),
+    ("Arc::into_inner", "    static rusty::Option<T> into_inner(Arc<T, A> this_) {", [
+        ACQUIRE,
+    ], [r"TODO: acquire"]),
+    ("Weak::inner", "    rusty::Option<WeakInner> inner() const {", [
+        "== std::numeric_limits<std::uintptr_t>::max()",   # Weak::new() is dangling: no block
+    ], [r"is_dangling stubbed"]),
+]
+# Default-constructed allocators the port may still write: none outside the
+# Weak default constructor (a dangling Weak, no block).
+GLOBAL_FORBIDDEN = [r"is_dangling stubbed", r"TODO: acquire"]
+
+
+def _fn_body(text: str, signature: str) -> str | None:
+    i = text.find(signature)
+    if i == -1:
+        return None
+    k = i + len(signature) - 1
+    depth = 0
+    for j in range(k, len(text)):
+        if text[j] == "{":
+            depth += 1
+        elif text[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[k:j + 1]
+    return None
+
+
+def check_drop_paths(cpp_out: Path) -> list[str]:
+    path = cpp_out / ARC_FILE
+    if not path.exists():
+        return [f"{path} does not exist"]
+    text = path.read_text()
+    problems = []
+    for name, signature, required, forbidden in DROP_PATH_REQUIREMENTS:
+        body = _fn_body(text, signature)
+        if body is None:
+            problems.append(f"{name}: `{signature.strip()}` not found")
+            continue
+        for needle in required:
+            if needle not in body:
+                problems.append(f"{name}: missing `{needle}`")
+        for pattern in forbidden:
+            m = re.search(pattern, body)
+            if m:
+                problems.append(f"{name}: contains `{m.group(0)}`")
+    for pattern in GLOBAL_FORBIDDEN:
+        n = len(re.findall(pattern, text))
+        if n:
+            problems.append(f"file: {n} occurrence(s) of `{pattern}`")
+    # A default-constructed allocator anywhere but the dangling-Weak
+    # constructor stands in for the one the Arc holds.
+    n = len(re.findall(DEFAULT_ALLOCATOR, text))
+    if n != 1:
+        problems.append(f"file: {n} default-constructed allocator(s) `A{{}}`, expected 1 (Weak())")
+    return problems
 
 
 def patch_arc_traits_specializations(cpp_out: Path) -> int:
@@ -769,19 +1057,31 @@ def patch_static_slice_default_lanes(cpp_out: Path) -> int:
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
+    # `--check-drop-paths <dir>`: only check_drop_paths over an already
+    # patched port (the vendored transpiled/arc_port/), read-only.
+    check_only = len(sys.argv) == 3 and sys.argv[1] == "--check-drop-paths"
+    if not check_only and len(sys.argv) != 2:
         print(__doc__)
         return 1
-    cpp_out = Path(sys.argv[1])
+    cpp_out = Path(sys.argv[-1])
     if not cpp_out.exists():
         print(f"error: {cpp_out} does not exist")
         return 1
+    if check_only:
+        problems = check_drop_paths(cpp_out)
+        for p in problems:
+            print(f"error: drop path check: {p}", file=sys.stderr)
+        if problems:
+            return 3
+        print(f"arc_port drop paths checked: {len(DROP_PATH_REQUIREMENTS)}")
+        return 0
 
     patches = [
         ("namespace using prefix", patch_namespace_using_prefix),
         ("drop misplaced module imports", patch_drop_misplaced_module_imports),
         ("arc-specific rewrites", patch_arc_specific),
-        ("arc ergonomic shims (make / operator->)", patch_arc_ergonomic_shims),
+        ("drop_slow / ~UniqueArc borrowed-allocator guard, new_in, make_mut", patch_arc_drop_paths),
+        ("arc ergonomic shims (make / operator-> / get / Weak())", patch_arc_ergonomic_shims),
         ("arc is_send / is_sync specializations (Arc<T,A>, Weak<T,A>)", patch_arc_traits_specializations),
         ("stub orphan impls", patch_stub_orphan_impls),
         ("static-slice Default lanes → panic bodies", patch_static_slice_default_lanes),
@@ -789,12 +1089,22 @@ def main() -> int:
 
     total = 0
     for name, fn in patches:
-        n = fn(cpp_out)
+        try:
+            n = fn(cpp_out)
+        except PatchAnchorMissing as e:
+            print(f"error: rule '{name}' did not apply: {e}", file=sys.stderr)
+            return 2
         if n:
             print(f"  applied: {name}")
         total += n
 
     print(f"arc_port patches applied: {total}")
+    problems = check_drop_paths(cpp_out)
+    if problems:
+        for p in problems:
+            print(f"error: drop path check: {p}", file=sys.stderr)
+        return 3
+    print(f"arc_port drop paths checked: {len(DROP_PATH_REQUIREMENTS)}")
     return 0
 
 

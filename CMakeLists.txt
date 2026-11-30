@@ -787,6 +787,11 @@ set(TEST_SOURCES
     # lost ~Weak's deallocation and nothing here counted blocks.
     tests/rc_port_alloc_accounting_test.cpp
     tests/arc_port_module_test.cpp
+    # The Arc counterpart of rc_port_alloc_accounting_test: blocks, allocator
+    # instances and value drops (counting / move-only allocators, counting
+    # aligned operator new/delete, four threads), Weak::new(), in-place make,
+    # assignment aliasing. Also built under AddressSanitizer below.
+    tests/arc_port_alloc_accounting_test.cpp
     tests/vec_deque_port_module_test.cpp
     tests/linked_list_port_module_test.cpp
     tests/string_port_module_test.cpp
@@ -1089,6 +1094,19 @@ if(RUSTY_HAVE_ASAN AND TARGET rc_port)
     set_tests_properties(rc_port_alloc_accounting_asan_test PROPERTIES
         ENVIRONMENT "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:exitcode=66")
     list(APPEND TEST_TARGETS rc_port_alloc_accounting_asan_test.out)
+endif()
+if(RUSTY_HAVE_ASAN AND TARGET arc_port)
+    add_executable(arc_port_alloc_accounting_asan_test.out tests/arc_port_alloc_accounting_test.cpp)
+    target_include_directories(arc_port_alloc_accounting_asan_test.out PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(arc_port_alloc_accounting_asan_test.out PRIVATE cxx_std_23)
+    target_link_libraries(arc_port_alloc_accounting_asan_test.out PRIVATE arc_port Threads::Threads)
+    # -march=native: must match the arc_port BMI's target features.
+    target_compile_options(arc_port_alloc_accounting_asan_test.out PRIVATE ${_rusty_asan_flags} -O1 -g -march=native)
+    target_link_options(arc_port_alloc_accounting_asan_test.out PRIVATE ${_rusty_asan_flags})
+    add_test(NAME arc_port_alloc_accounting_asan_test COMMAND arc_port_alloc_accounting_asan_test.out)
+    set_tests_properties(arc_port_alloc_accounting_asan_test PROPERTIES
+        ENVIRONMENT "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:exitcode=66")
+    list(APPEND TEST_TARGETS arc_port_alloc_accounting_asan_test.out)
 endif()
 
 add_custom_target(run-tests

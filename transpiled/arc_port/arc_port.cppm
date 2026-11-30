@@ -3594,12 +3594,16 @@ struct Arc {
             return Arc<T, A>::from_inner_in(rusty::ptr::NonNull<ArcInner<T>>::new_unchecked(ptr), std::move(alloc));
         }
     }
-    // patcher: ergonomic shims (make / operator->)
+    // patcher: ergonomic shims (make / operator-> / get)
     template<typename... Args>
     static Arc<T, A> make(Args&&... args) {
-        return Arc<T, A>::new_(T(std::forward<Args>(args)...));
+        return Arc<T, A>::from_inner(rusty::from_into<rusty::ptr::NonNull<ArcInner<T>>>((rusty::Box<ArcInner<T>>::emplace_with([&] { return ArcInner<T>{.strong = rusty::sync::atomic::AtomicUsize::new_(1), .weak = rusty::sync::atomic::AtomicUsize::new_(1), .data = T(std::forward<Args>(args)...)}; })).leak()));
     }
     const T* operator->() const { return &this->inner().data; }
+    T* operator->() { return const_cast<T*>(&this->inner().data); }
+    T& operator*() { return const_cast<T&>(this->inner().data); }
+    T* get() { return const_cast<T*>(&this->inner().data); }
+    const T* get() const { return &this->inner().data; }
 
     static Arc<T> new_(T data) {
         auto x = rusty::Box<ArcInner<T>>::new_(ArcInner<T>{.strong = rusty::sync::atomic::AtomicUsize::new_(1), .weak = rusty::sync::atomic::AtomicUsize::new_(1), .data = std::move(data)});
@@ -3696,11 +3700,21 @@ struct Arc {
         return try_map<std::tuple_element_t<0, typename __RustyD1::type>>(std::forward<decltype(this_)>(this_), std::forward<__RustyF1>(f));
     }
     static Arc<T, A> new_in(T data, A alloc) {
-        auto x = rusty::Box<ArcInner<T>>::new_in(ArcInner<T>{.strong = rusty::sync::atomic::AtomicUsize::new_(1), .weak = rusty::sync::atomic::AtomicUsize::new_(1), .data = std::move(data)}, std::move(alloc));
-        auto [ptr_shadow1, alloc_shadow1] = rusty::detail::deref_if_pointer_like(std::remove_cvref_t<decltype(rusty::detail::deref_if_pointer(x))>::into_unique(std::move(x)));
+        // Port: sync.rs boxes the ArcInner with `Box::new_in(ArcInner { .. },
+        // alloc)` and takes it apart with `Box::into_unique`. The emitter
+        // spells that Box `Box<ArcInner<T>>` (Global) where Rust infers
+        // `Box<ArcInner<T>, A>`, and the port Box has no into_unique, so the
+        // ArcInner is allocated through `alloc` directly, as Box::new_in
+        // would, and the Arc keeps `alloc`: the last Weak frees through it.
+        constexpr auto layout = rusty::alloc::Layout::for_value<ArcInner<T>>();
+        auto mem = alloc.allocate(layout);
+        if (mem.is_err()) {
+            rusty::alloc::handle_alloc_error(layout);
+        }
+        auto* inner = ::new (static_cast<void*>(std::move(mem).unwrap().as_ptr())) ArcInner<T>{.strong = rusty::sync::atomic::AtomicUsize::new_(1), .weak = rusty::sync::atomic::AtomicUsize::new_(1), .data = std::move(data)};
         // @unsafe
         {
-            return Arc<T, A>::from_inner_in(rusty::from_into<rusty::ptr::NonNull<ArcInner<T>>>(std::move(ptr_shadow1)), std::move(alloc_shadow1));
+            return Arc<T, A>::from_inner_in(rusty::ptr::NonNull<ArcInner<T>>::new_unchecked(inner), std::move(alloc));
         }
     }
     static Arc<rusty::MaybeUninit<T>, A> new_uninit_in(A alloc) {
@@ -3743,9 +3757,17 @@ return Arc<T, A>::from_inner_in(std::move(init_ptr), std::move(alloc_shadow2)); 
         }
     }
     static rusty::Result<Arc<T, A>, rusty::alloc::AllocError> try_new_in(T data, A alloc) {
-        auto&& x = RUSTY_TRY_INTO(rusty::Box<ArcInner<T>>::try_new_in(ArcInner<T>{.strong = rusty::sync::atomic::AtomicUsize::new_(1), .weak = rusty::sync::atomic::AtomicUsize::new_(1), .data = std::move(data)}, std::move(alloc)), rusty::Result<Arc<T, A>, rusty::alloc::AllocError>);
-        auto [ptr_shadow1, alloc_shadow1] = rusty::detail::deref_if_pointer_like(std::remove_cvref_t<decltype(rusty::detail::deref_if_pointer(x))>::into_unique(std::move(x)));
-        return rusty::Result<Arc<T, A>, rusty::alloc::AllocError>::Ok(Arc<T, A>::from_inner_in(rusty::from_into<rusty::ptr::NonNull<ArcInner<T>>>(std::move(ptr_shadow1)), std::move(alloc_shadow1)));
+        // Port: as new_in, through `alloc` directly (the emitted
+        // `Box<ArcInner<T>>::try_new_in` + `Box::into_unique` is Global-typed
+        // and the port Box has no into_unique).
+        constexpr auto layout = rusty::alloc::Layout::for_value<ArcInner<T>>();
+        auto mem = alloc.allocate(layout);
+        if (mem.is_err()) {
+            return rusty::Result<Arc<T, A>, rusty::alloc::AllocError>::Err(rusty::alloc::AllocError{});
+        }
+        auto* inner = ::new (static_cast<void*>(std::move(mem).unwrap().as_ptr())) ArcInner<T>{.strong = rusty::sync::atomic::AtomicUsize::new_(1), .weak = rusty::sync::atomic::AtomicUsize::new_(1), .data = std::move(data)};
+        return rusty::Result<Arc<T, A>, rusty::alloc::AllocError>::Ok(
+            Arc<T, A>::from_inner_in(rusty::ptr::NonNull<ArcInner<T>>::new_unchecked(inner), std::move(alloc)));
     }
     static rusty::Result<Arc<rusty::MaybeUninit<T>, A>, rusty::alloc::AllocError> try_new_uninit_in(A alloc) {
         // @unsafe
@@ -3763,7 +3785,7 @@ return Arc<T, A>::from_inner_in(std::move(init_ptr), std::move(alloc_shadow2)); 
         if (this_.inner().strong.compare_exchange(1, 0, rusty::sync::atomic::Ordering::Relaxed, rusty::sync::atomic::Ordering::Relaxed).is_err()) {
             return rusty::Result<T, Arc<T, A>>::Err(std::move(this_));
         }
-        // TODO: acquire!(...)
+        rusty::sync::atomic::fence(rusty::sync::atomic::Ordering::Acquire);  // sync.rs: acquire!(..)
         auto this_shadow1 = rusty::mem::manually_drop_new(std::move(this_));
         T elem = rusty::ptr::read(rusty::addr_of_temp(rusty::detail::deref_if_pointer((*this_shadow1)).ptr.as_ref().data));
         A alloc = rusty::ptr::read(&rusty::detail::deref_if_pointer((*this_shadow1)).alloc);
@@ -3772,11 +3794,11 @@ return Arc<T, A>::from_inner_in(std::move(init_ptr), std::move(alloc_shadow2)); 
     }
     static rusty::Option<T> into_inner(Arc<T, A> this_) {
         auto this_shadow1 = rusty::mem::ManuallyDrop<Arc<T, A>>::new_(std::move(this_));
-        if (this_shadow1.inner().strong.fetch_sub(1, rusty::sync::atomic::Ordering::Release) != 1) {
+        if ((*this_shadow1).inner().strong.fetch_sub(1, rusty::sync::atomic::Ordering::Release) != 1) {
             return rusty::Option<T>{rusty::None};
         }
-        // TODO: acquire!(...)
-        auto inner = rusty::ptr::read(&Arc<T, A>::get_mut_unchecked(this_shadow1));
+        rusty::sync::atomic::fence(rusty::sync::atomic::Ordering::Acquire);  // sync.rs: acquire!(..)
+        auto inner = rusty::ptr::read(&Arc<T, A>::get_mut_unchecked(*this_shadow1));
         auto alloc = rusty::ptr::read(&rusty::detail::deref_if_pointer((*this_shadow1)).alloc);
         rusty::mem::drop(Weak<T, A>(std::move(rusty::detail::deref_if_pointer((*this_shadow1)).ptr), std::move(alloc)));
         return rusty::Option<T>(std::move(inner));
@@ -3855,12 +3877,12 @@ return reinterpret_cast<std::add_pointer_t<ArcInner<std::span<const rusty::Maybe
     }
     static std::tuple<std::add_pointer_t<std::add_const_t<T>>, A> into_raw_with_allocator(Arc<T, A> this_) {
         auto this_shadow1 = rusty::mem::ManuallyDrop<Arc<T, A>>::new_(std::move(this_));
-        auto ptr_shadow1 = Arc<T, A>::as_ptr(this_shadow1);
+        auto ptr_shadow1 = Arc<T, A>::as_ptr(*this_shadow1);
         auto alloc = rusty::ptr::read(&rusty::detail::deref_if_pointer((*this_shadow1)).alloc);
         return std::make_tuple(ptr_shadow1, std::move(alloc));
     }
     static std::add_pointer_t<std::add_const_t<T>> as_ptr(const Arc<T, A>& this_) {
-        const std::add_pointer_t<ArcInner<T>> ptr_shadow1 = std::remove_cvref_t<decltype((this_.ptr))>::as_ptr(this_.ptr);
+        const std::add_pointer_t<ArcInner<T>> ptr_shadow1 = this_.ptr.as_ptr();
         // @unsafe
         {
             return &(*ptr_shadow1).data;
@@ -3870,7 +3892,7 @@ return reinterpret_cast<std::add_pointer_t<ArcInner<std::span<const rusty::Maybe
         // @unsafe
         {
             const auto offset = ::rusty::port::sync::data_offset<std::remove_pointer_t<std::remove_cvref_t<decltype((ptr))>>>(ptr);
-            auto arc_ptr = rusty::detail::ptr_cast<std::add_pointer_t<ArcInner<T>>>(ptr->byte_sub(std::move(offset)));
+            auto arc_ptr = reinterpret_cast<std::add_pointer_t<ArcInner<T>>>(reinterpret_cast<std::uintptr_t>(ptr) - offset);
             return Arc<T, A>::from_ptr_in(std::move(arc_ptr), std::move(alloc));
         }
     }
@@ -3888,8 +3910,8 @@ return reinterpret_cast<std::add_pointer_t<ArcInner<std::span<const rusty::Maybe
                 bool _m_matched = false;
                 if (!_m_matched) {
                     if (rusty::detail::deref_if_pointer(_m).is_ok()) {
-                        if (!(rusty::detail::rust_not(false /* patcher: is_dangling stubbed */))) { rusty::panic::do_panic("assertion failed: ! is_dangling (this . ptr . as_ptr ())"); }
-                        return Weak<T, A>(this_.ptr, A{});
+                        if (!(rusty::detail::rust_not((reinterpret_cast<std::uintptr_t>(rusty::as_ptr(this_.ptr)) == std::numeric_limits<std::uintptr_t>::max())))) { rusty::panic::do_panic("assertion failed: ! is_dangling (this . ptr . as_ptr ())"); }
+                        return Weak<T, A>(this_.ptr, rusty::clone(this_.alloc));
                         _m_matched = true;
                     }
                 }
@@ -3932,7 +3954,17 @@ return reinterpret_cast<std::add_pointer_t<ArcInner<std::span<const rusty::Maybe
         }
     }
     void drop_slow() {
-        const auto _weak = Weak<T, A>(this->ptr, A{});
+        struct BorrowedWeak {
+            Arc& owner;
+            ~BorrowedWeak() noexcept(false) {
+                auto& inner = *rusty::as_ptr(owner.ptr);
+                if (inner.weak.fetch_sub(1, rusty::sync::atomic::Ordering::Release) == 1) {
+                    rusty::sync::atomic::fence(rusty::sync::atomic::Ordering::Acquire);  // sync.rs: acquire!(inner.weak)
+                    rusty::deref_call(owner.alloc, rusty::detail::__mdisp_deallocate{}, rusty::ptr::cast(owner.ptr), Layout::for_value(inner));
+                }
+            }
+        };
+        const BorrowedWeak _weak{*this};
         // @unsafe
         {
             rusty::ptr::drop_in_place(&(*rusty::as_ptr(this->ptr)).data);
@@ -4075,7 +4107,7 @@ return reinterpret_cast<std::add_pointer_t<ArcInner<std::span<const rusty::Maybe
         }
         // @unsafe
         {
-            return Arc<T, A>::from_inner_in(this->ptr, A{});
+            return Arc<T, A>::from_inner_in(this->ptr, rusty::clone(this->alloc));
         }
     }
     const T& operator*() const {
@@ -4115,7 +4147,7 @@ return reinterpret_cast<std::add_pointer_t<ArcInner<std::span<const rusty::Maybe
         if (this->inner().strong.fetch_sub(1, rusty::sync::atomic::Ordering::Release) != 1) {
             return;
         }
-        // TODO: acquire!(...)
+        rusty::sync::atomic::fence(rusty::sync::atomic::Ordering::Acquire);  // sync.rs: acquire!(..)
         if (!(rusty::detail::rust_not((reinterpret_cast<std::uintptr_t>(rusty::as_ptr(this->ptr)) == reinterpret_cast<std::uintptr_t>(&STATIC_INNER_SLICE.inner))))) { throw std::logic_error("Arcs backed by a static should never reach a strong count of 0. Likely decrement_strong_count or from_raw were called too many times."); }
         // @unsafe
         {
@@ -4372,6 +4404,12 @@ struct Weak {
     rusty::fmt::Result fmt(rusty::fmt::Formatter& f) const {
         return rusty::write_fmt(f, std::string("(Weak)"));
     }
+    // Port (hand-written-Weak compatibility, b00442e5; lost by the
+    // 1db369a2 re-vendoring): a default-constructed Weak is
+    // `Weak::new()`, the dangling sentinel that never upgrades and frees
+    // nothing. C++ consumers declare `Weak<T> w{};`.
+    Weak() requires std::is_default_constructible_v<A>
+        : Weak(rusty::ptr::NonNull<ArcInner<T>>::without_provenance(rusty::num::NonZero<size_t>(std::numeric_limits<size_t>::max())), A{}) {}
     static constexpr Weak<T> new_() {
         return Weak<T>(rusty::ptr::NonNull<ArcInner<T>>::without_provenance(rusty::num::NonZero<size_t>(std::numeric_limits<size_t>::max())), rusty::alloc::Global{});
     }
@@ -4391,8 +4429,8 @@ struct Weak {
         return this->alloc;
     }
     std::add_pointer_t<std::add_const_t<T>> as_ptr() const {
-        const std::add_pointer_t<ArcInner<T>> ptr_shadow1 = std::remove_cvref_t<decltype((this->ptr))>::as_ptr(this->ptr);
-        if (false /* patcher: is_dangling stubbed */) {
+        const std::add_pointer_t<ArcInner<T>> ptr_shadow1 = this->ptr.as_ptr();
+        if ((reinterpret_cast<std::uintptr_t>(ptr_shadow1) == std::numeric_limits<std::uintptr_t>::max())) {
             return reinterpret_cast<std::add_pointer_t<std::add_const_t<T>>>(ptr_shadow1);
         } else {
             // @unsafe
@@ -4409,11 +4447,11 @@ struct Weak {
     }
     static Weak<T, A> from_raw_in(std::add_pointer_t<std::add_const_t<T>> ptr, A alloc) {
         auto ptr_shadow1 = [&]() {
-if (false /* patcher: is_dangling stubbed */) {
+if ((reinterpret_cast<std::uintptr_t>(ptr) == std::numeric_limits<std::uintptr_t>::max())) {
 return const_cast<std::add_pointer_t<ArcInner<T>>>(reinterpret_cast<std::add_pointer_t<std::add_const_t<ArcInner<T>>>>(ptr));
 } else {
 const auto offset = ::rusty::port::sync::data_offset<std::remove_pointer_t<std::remove_cvref_t<decltype((ptr))>>>(ptr);
-return rusty::detail::ptr_cast<std::add_pointer_t<ArcInner<T>>>(ptr->byte_sub(std::move(offset)));
+return reinterpret_cast<std::add_pointer_t<ArcInner<T>>>(reinterpret_cast<std::uintptr_t>(ptr) - offset);
 }
 }();
         return Weak<T, A>(rusty::ptr::NonNull<ArcInner<T>>::new_unchecked(std::move(ptr_shadow1)), std::move(alloc));
@@ -4429,7 +4467,7 @@ return rusty::detail::ptr_cast<std::add_pointer_t<ArcInner<T>>>(ptr->byte_sub(st
         if (RUSTY_TRY_OPT(this->inner()).strong.try_update(rusty::sync::atomic::Ordering::Acquire, rusty::sync::atomic::Ordering::Relaxed, std::move(checked_increment)).is_ok()) {
             // @unsafe
             {
-                return rusty::Option<Arc<T, A>>(Arc<T, A>::from_inner_in(this->ptr, A{}));
+                return rusty::Option<Arc<T, A>>(Arc<T, A>::from_inner_in(this->ptr, rusty::clone(this->alloc)));
             }
         } else {
             return rusty::Option<Arc<T, A>>{rusty::None};
@@ -4459,7 +4497,7 @@ return rusty::detail::ptr_cast<std::add_pointer_t<ArcInner<T>>>(ptr->byte_sub(st
     }
     rusty::Option<WeakInner> inner() const {
         const auto ptr_shadow1 = const_cast<std::add_pointer_t<ArcInner<T>>>(reinterpret_cast<std::add_pointer_t<std::add_const_t<ArcInner<T>>>>(rusty::as_ptr(this->ptr)));
-        if (false /* patcher: is_dangling stubbed */) {
+        if ((reinterpret_cast<std::uintptr_t>(ptr_shadow1) == std::numeric_limits<std::uintptr_t>::max())) {
             return rusty::Option<WeakInner>{rusty::None};
         } else {
             return rusty::Option<WeakInner>(WeakInner{.weak = (*ptr_shadow1).weak, .strong = (*ptr_shadow1).strong});
@@ -4476,22 +4514,29 @@ return rusty::detail::ptr_cast<std::add_pointer_t<ArcInner<T>>>(ptr->byte_sub(st
                 abort();
             }
         }
-        return Weak<T, A>(this->ptr, A{});
+        return Weak<T, A>(this->ptr, rusty::clone(this->alloc));
     }
     static Weak<T> default_() {
         return Weak<T>::new_();
     }
     ~Weak() noexcept(false) {
         if (_rusty_forgotten) { return; }
-        auto&& _scrutinee = this->inner();
-        if (!_scrutinee.is_some()) { return; }
-        auto&& inner = _scrutinee.unwrap();
-        if (inner.weak.fetch_sub(1, rusty::sync::atomic::Ordering::Release) == 1) {
-            if (reinterpret_cast<std::uintptr_t>(rusty::as_ptr(this->ptr)) == reinterpret_cast<std::uintptr_t>(&STATIC_INNER_SLICE.inner)) {
-                throw std::logic_error("Arc/Weaks backed by a static should never be deallocated.");
+        std::optional<std::remove_cvref_t<decltype((this->inner()).unwrap())>> _iflet_value0;
+        {
+            auto&& _iflet_scrutinee = this->inner();
+            if (_iflet_scrutinee.is_some()) {
+                auto inner_shadow1 = _iflet_scrutinee.unwrap();
+                _iflet_value0.emplace(inner_shadow1);
+            } else { return; }
+        }
+        const auto inner = std::move(_iflet_value0).value();
+        if ([&](auto&& __r) -> decltype(auto) { if constexpr (requires { (__r.weak); }) { return (__r.weak); } else if constexpr (requires { (__r.weak_field); }) { return (__r.weak_field); } else if constexpr (requires { ((*__r).weak); }) { return ((*__r).weak); } else { return ((*__r).weak_field); } }(inner).fetch_sub(1, rusty::sync::atomic::Ordering::Release) == 1) {
+            rusty::sync::atomic::fence(rusty::sync::atomic::Ordering::Acquire);  // sync.rs: acquire!(..)
+            if (!(rusty::detail::rust_not((reinterpret_cast<std::uintptr_t>(rusty::as_ptr(this->ptr)) == reinterpret_cast<std::uintptr_t>(&STATIC_INNER_SLICE.inner))))) { throw std::logic_error("Arc/Weaks backed by a static should never be deallocated. Likely decrement_strong_count or from_raw were called too many times."); }
+            // @unsafe
+            {
+                rusty::deref_call(this->alloc, rusty::detail::__mdisp_deallocate{}, rusty::ptr::cast(this->ptr), Layout::for_value<std::remove_cvref_t<decltype(*(rusty::as_ptr(this->ptr)))>>());
             }
-            auto __layout = Layout::for_value<std::remove_cvref_t<decltype(*rusty::as_ptr(this->ptr))>>();
-            this->alloc.deallocate(this->ptr.cast(), std::move(__layout));
         }
     }
 };
@@ -4558,7 +4603,7 @@ struct UniqueArcUninit {
         const auto offset = ::rusty::port::sync::data_offset_alignment(this->layout_for_value.alignment());
         // @unsafe
         {
-            return rusty::detail::ptr_cast<std::add_pointer_t<T>>(rusty::as_ptr(this->ptr)->byte_add(std::move(offset)));
+            return reinterpret_cast<std::add_pointer_t<T>>(reinterpret_cast<std::uintptr_t>(rusty::as_ptr(this->ptr)) + offset);
         }
     }
     Arc<T, A> into_arc() {
@@ -4735,7 +4780,7 @@ struct UniqueArc {
     }
     static UniqueArc<T, A> from_raw(std::add_pointer_t<std::add_const_t<T>> ptr) {
         const auto offset = ::rusty::port::sync::data_offset<std::remove_pointer_t<std::remove_cvref_t<decltype((ptr))>>>(ptr);
-        auto rc_ptr = rusty::detail::ptr_cast<std::add_pointer_t<ArcInner<T>>>(ptr->byte_sub(std::move(offset)));
+        auto rc_ptr = reinterpret_cast<std::add_pointer_t<ArcInner<T>>>(reinterpret_cast<std::uintptr_t>(ptr) - offset);
         return UniqueArc<T, A>(rusty::ptr::NonNull<ArcInner<T>>::new_unchecked(rc_ptr), rusty::PhantomData<ArcInner<T>>{}, rusty::PhantomData<std::add_pointer_t<T>>{}, rusty::alloc::Global{});
     }
     static std::add_pointer_t<std::add_const_t<T>> into_raw(UniqueArc<T, A> this_) {
@@ -4743,8 +4788,17 @@ struct UniqueArc {
         return UniqueArc<T, A>::as_ptr(*this_shadow1);
     }
     static UniqueArc<T, A> new_in(T data, A alloc) {
-        auto [ptr_shadow1, alloc_shadow1] = rusty::detail::deref_if_pointer_like(rusty::Box<std::remove_cvref_t<decltype((rusty::Box<ArcInner<T>>::new_in(ArcInner<T>{.strong = rusty::sync::atomic::AtomicUsize::new_(0), .weak = rusty::sync::atomic::AtomicUsize::new_(1), .data = std::move(data)}, std::move(alloc))))>>::into_unique(rusty::Box<ArcInner<T>>::new_in(ArcInner<T>{.strong = rusty::sync::atomic::AtomicUsize::new_(0), .weak = rusty::sync::atomic::AtomicUsize::new_(1), .data = std::move(data)}, std::move(alloc))));
-        return UniqueArc<T, A>(rusty::from_into<rusty::ptr::NonNull<ArcInner<T>>>(std::move(ptr_shadow1)), rusty::PhantomData<ArcInner<T>>{}, rusty::PhantomData<std::add_pointer_t<T>>{}, std::move(alloc_shadow1));
+        // Port: as Arc::new_in, through `alloc` directly (the emitted
+        // `Box<ArcInner<T>>::new_in` + `Box::into_unique` is Global-typed and
+        // the port Box has no into_unique). sync.rs: strong 0 (unique), weak 1
+        // (the UniqueArc's own, so the block outlives its Weaks).
+        constexpr auto layout = rusty::alloc::Layout::for_value<ArcInner<T>>();
+        auto mem = alloc.allocate(layout);
+        if (mem.is_err()) {
+            rusty::alloc::handle_alloc_error(layout);
+        }
+        auto* inner = ::new (static_cast<void*>(std::move(mem).unwrap().as_ptr())) ArcInner<T>{.strong = rusty::sync::atomic::AtomicUsize::new_(0), .weak = rusty::sync::atomic::AtomicUsize::new_(1), .data = std::move(data)};
+        return UniqueArc<T, A>(rusty::ptr::NonNull<ArcInner<T>>::new_unchecked(inner), rusty::PhantomData<ArcInner<T>>{}, rusty::PhantomData<std::add_pointer_t<T>>{}, std::move(alloc));
     }
     static Arc<T, A> into_arc(UniqueArc<T, A> this_) {
         auto this_shadow1 = rusty::mem::manually_drop_new(std::move(this_));
@@ -4765,7 +4819,7 @@ struct UniqueArc {
         }
     }
     static std::add_pointer_t<std::add_const_t<T>> as_ptr(const UniqueArc<T, A>& this_) {
-        const std::add_pointer_t<ArcInner<T>> ptr_shadow1 = std::remove_cvref_t<decltype((this_.ptr))>::as_ptr(this_.ptr);
+        const std::add_pointer_t<ArcInner<T>> ptr_shadow1 = this_.ptr.as_ptr();
         // @unsafe
         {
             return &(*ptr_shadow1).data;
@@ -4783,7 +4837,7 @@ struct UniqueArc {
         if (rusty::detail::deref_if_pointer_like(old_size) > rusty::detail::deref_if_pointer_like(MAX_REFCOUNT)) {
             abort();
         }
-        return Weak<T, A>(this_.ptr, A{});
+        return Weak<T, A>(this_.ptr, rusty::clone(this_.alloc));
     }
     /* patcher: assume_init method deleted (Cluster A SFINAE) */
     const T& operator*() const {
@@ -4800,7 +4854,17 @@ struct UniqueArc {
     }
     ~UniqueArc() noexcept(false) {
         if (_rusty_forgotten) { return; }
-        const auto _weak = Weak<T, A>(this->ptr, A{});
+        struct BorrowedWeak {
+            UniqueArc& owner;
+            ~BorrowedWeak() noexcept(false) {
+                auto& inner = *rusty::as_ptr(owner.ptr);
+                if (inner.weak.fetch_sub(1, rusty::sync::atomic::Ordering::Release) == 1) {
+                    rusty::sync::atomic::fence(rusty::sync::atomic::Ordering::Acquire);  // sync.rs: acquire!(inner.weak)
+                    rusty::deref_call(owner.alloc, rusty::detail::__mdisp_deallocate{}, rusty::ptr::cast(owner.ptr), Layout::for_value(inner));
+                }
+            }
+        };
+        const BorrowedWeak _weak{*this};
         // @unsafe
         {
             rusty::ptr::drop_in_place(&(*rusty::as_ptr(this->ptr)).data);
@@ -4828,10 +4892,9 @@ rusty::alloc::Layout arcinner_layout_for_value_layout(rusty::alloc::Layout layou
 // @unsafe
 template<typename T>
 size_t data_offset(std::add_pointer_t<std::add_const_t<T>> ptr) {
-    // @unsafe
-    {
-        return ::rusty::port::sync::data_offset_alignment(rusty::ptr::Alignment::of_val_raw(ptr));
-    }
+    // Port: T is always sized here — the value's offset inside ArcInner<T>.
+    (void)ptr;
+    return offsetof(ArcInner<T>, data);
 }
 
 size_t data_offset_alignment(rusty::ptr::Alignment alignment) {
@@ -4843,43 +4906,50 @@ size_t data_offset_alignment(rusty::ptr::Alignment alignment) {
 template<typename T, typename A>
     requires (rusty::alloc::Allocator<A>)
 Arc<T, A> Arc<T, A>::clone_from_ref_in(const T& value, A alloc) {
-    using Error = typename Arc<T, A>::Error;
-    using Target = typename Arc<T, A>::Target;
-    UniqueArcUninit<T, A> in_progress = UniqueArcUninit<T, A>::new_(value, std::move(alloc));
-    auto initialized_clone = [&]() { rusty::deref_call(value, rusty::detail::__mdisp_clone_to_uninit{}, rusty::ptr::cast(in_progress.data_ptr()));
-return in_progress.into_arc(); }();
-    return std::move(initialized_clone);
+    // Port: Clone::clone is copy construction; the UniqueArcUninit /
+    // clone_to_uninit byte dance does not compile in the port (as rc_port's).
+    return Arc<T, A>::new_in(T(value), std::move(alloc));
 }
 
 template<typename T, typename A>
     requires (rusty::alloc::Allocator<A>)
 rusty::Result<Arc<T, A>, rusty::alloc::AllocError> Arc<T, A>::try_clone_from_ref_in(const T& value, A alloc) {
-    using Error = typename Arc<T, A>::Error;
-    using Target = typename Arc<T, A>::Target;
-    UniqueArcUninit<T, A> in_progress = RUSTY_TRY_INTO((UniqueArcUninit<T, A>::try_new(value, std::move(alloc))), rusty::Result<Arc<T, A>, rusty::alloc::AllocError>);
-    auto initialized_clone = [&]() { rusty::deref_call(value, rusty::detail::__mdisp_clone_to_uninit{}, rusty::ptr::cast(in_progress.data_ptr()));
-return in_progress.into_arc(); }();
-    return rusty::Result<Arc<T, A>, rusty::alloc::AllocError>::Ok(std::move(initialized_clone));
+    // Port: as clone_from_ref_in.
+    return Arc<T, A>::try_new_in(T(value), std::move(alloc));
 }
 
 template<typename T, typename A>
     requires (rusty::alloc::Allocator<A>)
 T& Arc<T, A>::make_mut(Arc<T, A>& this_) {
-    using Error = typename Arc<T, A>::Error;
-    using Target = typename Arc<T, A>::Target;
     Arc<T, A>* this_shadow1 = &this_;
-    auto __size_of_val_v = size_of_val(rusty::detail::deref_if_pointer_like(*this_shadow1));
     if (((*this_shadow1)).inner().strong.compare_exchange(1, 0, rusty::sync::atomic::Ordering::Acquire, rusty::sync::atomic::Ordering::Relaxed).is_err()) {
+        // Other Arcs: clone the value into a fresh allocation from a clone
+        // of the same allocator (sync.rs: clone_from_ref_in(&**this,
+        // this.alloc.clone())).
         *this_shadow1 = Arc<T, A>::clone_from_ref_in(rusty::detail::deref_if_pointer_like(*this_shadow1), rusty::clone((*this_shadow1).alloc));
     } else if (((*this_shadow1)).inner().weak.load(rusty::sync::atomic::Ordering::Relaxed) != 1) {
+        // sync.rs: the strong count is already 0 (the CAS above); only Weaks
+        // share the block. `_weak` is this Arc's implicit weak reference; it
+        // frees the old block if no other Weak is left.
         const auto _weak = Weak<T, A>((*this_shadow1).ptr, rusty::clone((*this_shadow1).alloc));
-        UniqueArcUninit<T, A> in_progress = UniqueArcUninit<T, A>::new_(rusty::detail::deref_if_pointer_like(*this_shadow1), rusty::clone((*this_shadow1).alloc));
+        // Port: sync.rs copies the value's bytes into a fresh allocation
+        // (UniqueArcUninit + a byte copy), a relocation C++ does not have for
+        // a non-trivially-copyable T. Move-construct the value into a fresh
+        // Arc from a clone of the same allocator and destroy the moved-from
+        // value in place: it is destroyed exactly once.
+        ArcInner<T>* old = rusty::as_ptr((*this_shadow1).ptr);
+        Arc<T, A> fresh = Arc<T, A>::new_in(std::move(old->data), rusty::clone((*this_shadow1).alloc));
         // @unsafe
         {
-            rusty::ptr::copy_nonoverlapping(reinterpret_cast<uint8_t*>(rusty::ptr::from_ref(rusty::detail::deref_if_pointer_like(*this_shadow1))), reinterpret_cast<uint8_t*>(in_progress.data_ptr()), std::move(__size_of_val_v));
-            rusty::ptr::write_(*this_shadow1, in_progress.into_arc());
+            rusty::ptr::drop_in_place(&old->data);
+            // sync.rs's `ptr::write(this, ..)` never drops the old Arc's
+            // allocator; destroy it, then write the fresh Arc over the dead
+            // object (an allocator instance leak otherwise).
+            std::destroy_at(std::addressof((*this_shadow1).alloc));
+            rusty::ptr::write_(*this_shadow1, std::move(fresh));
         }
     } else {
+        // The only reference of either kind: bump the strong count back up.
         ((*this_shadow1)).inner().strong.store(1, rusty::sync::atomic::Ordering::Release);
     }
     // @unsafe
