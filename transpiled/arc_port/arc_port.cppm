@@ -781,32 +781,56 @@ formatter->out_ += ".. }";
 return Result::Ok(std::make_tuple());
 }
 };
-template<typename... Args>
-static Result debug_tuple_field1_finish(Args&&...) { return Result::Ok(std::make_tuple()); }
-template<typename... Args>
-static Result debug_tuple_field2_finish(Args&&...) { return Result::Ok(std::make_tuple()); }
-template<typename... Args>
-static Result debug_tuple_field3_finish(Args&&...) { return Result::Ok(std::make_tuple()); }
-template<typename... Args>
-static Result debug_tuple_field4_finish(Args&&...) { return Result::Ok(std::make_tuple()); }
-template<typename... Args>
-static Result debug_tuple_field5_finish(Args&&...) { return Result::Ok(std::make_tuple()); }
-template<typename... Args>
-static Result debug_struct_field1_finish(Args&&...) { return Result::Ok(std::make_tuple()); }
-template<typename... Args>
-static Result debug_struct_field2_finish(Args&&...) { return Result::Ok(std::make_tuple()); }
-template<typename... Args>
-static Result debug_struct_field3_finish(Args&&...) { return Result::Ok(std::make_tuple()); }
-template<typename... Args>
-static Result debug_struct_field4_finish(Args&&...) { return Result::Ok(std::make_tuple()); }
-template<typename... Args>
-static Result debug_struct_field5_finish(Args&&...) { return Result::Ok(std::make_tuple()); }
-template<typename... Args>
-static Result debug_struct_field6_finish(Args&&...) { return Result::Ok(std::make_tuple()); }
-template<typename... Args>
-static Result debug_struct_field7_finish(Args&&...) { return Result::Ok(std::make_tuple()); }
-template<typename... Args>
-static Result debug_struct_field8_finish(Args&&...) { return Result::Ok(std::make_tuple()); }
+// `#[derive(Debug)]` expands to `Formatter::debug_tuple_fieldN_finish(name, &f1, ..)`
+// and `debug_struct_fieldN_finish(name, k1, &v1, ..)`; they were no-op statics
+// (every derived enum/struct Debug printed an empty name — serde_test's Token
+// Display forwards to it). The builders above write them.
+template<typename Name, typename... Vals>
+Result debug_tuple_fields_finish_(Name&& name, Vals&&... vals) const {
+DebugTuple tuple(this);
+tuple.name(std::forward<Name>(name));
+(tuple.field(std::forward<Vals>(vals)), ...);
+return tuple.finish();
+}
+static void debug_struct_add_fields_(DebugStruct&) {}
+template<typename Key, typename Val, typename... Rest>
+static void debug_struct_add_fields_(DebugStruct& s, Key&& key, Val&& val, Rest&&... rest) {
+s.field(std::forward<Key>(key), std::forward<Val>(val));
+debug_struct_add_fields_(s, std::forward<Rest>(rest)...);
+}
+template<typename Name, typename... Pairs>
+Result debug_struct_pairs_finish_(Name&& name, Pairs&&... pairs) const {
+DebugStruct s(this);
+s.name(std::forward<Name>(name));
+debug_struct_add_fields_(s, std::forward<Pairs>(pairs)...);
+return s.finish();
+}
+template<typename Name, typename... Vals>
+Result debug_tuple_field1_finish(Name&& name, Vals&&... vals) const { return debug_tuple_fields_finish_(std::forward<Name>(name), std::forward<Vals>(vals)...); }
+template<typename Name, typename... Vals>
+Result debug_tuple_field2_finish(Name&& name, Vals&&... vals) const { return debug_tuple_fields_finish_(std::forward<Name>(name), std::forward<Vals>(vals)...); }
+template<typename Name, typename... Vals>
+Result debug_tuple_field3_finish(Name&& name, Vals&&... vals) const { return debug_tuple_fields_finish_(std::forward<Name>(name), std::forward<Vals>(vals)...); }
+template<typename Name, typename... Vals>
+Result debug_tuple_field4_finish(Name&& name, Vals&&... vals) const { return debug_tuple_fields_finish_(std::forward<Name>(name), std::forward<Vals>(vals)...); }
+template<typename Name, typename... Vals>
+Result debug_tuple_field5_finish(Name&& name, Vals&&... vals) const { return debug_tuple_fields_finish_(std::forward<Name>(name), std::forward<Vals>(vals)...); }
+template<typename Name, typename... Pairs>
+Result debug_struct_field1_finish(Name&& name, Pairs&&... pairs) const { return debug_struct_pairs_finish_(std::forward<Name>(name), std::forward<Pairs>(pairs)...); }
+template<typename Name, typename... Pairs>
+Result debug_struct_field2_finish(Name&& name, Pairs&&... pairs) const { return debug_struct_pairs_finish_(std::forward<Name>(name), std::forward<Pairs>(pairs)...); }
+template<typename Name, typename... Pairs>
+Result debug_struct_field3_finish(Name&& name, Pairs&&... pairs) const { return debug_struct_pairs_finish_(std::forward<Name>(name), std::forward<Pairs>(pairs)...); }
+template<typename Name, typename... Pairs>
+Result debug_struct_field4_finish(Name&& name, Pairs&&... pairs) const { return debug_struct_pairs_finish_(std::forward<Name>(name), std::forward<Pairs>(pairs)...); }
+template<typename Name, typename... Pairs>
+Result debug_struct_field5_finish(Name&& name, Pairs&&... pairs) const { return debug_struct_pairs_finish_(std::forward<Name>(name), std::forward<Pairs>(pairs)...); }
+template<typename Name, typename... Pairs>
+Result debug_struct_field6_finish(Name&& name, Pairs&&... pairs) const { return debug_struct_pairs_finish_(std::forward<Name>(name), std::forward<Pairs>(pairs)...); }
+template<typename Name, typename... Pairs>
+Result debug_struct_field7_finish(Name&& name, Pairs&&... pairs) const { return debug_struct_pairs_finish_(std::forward<Name>(name), std::forward<Pairs>(pairs)...); }
+template<typename Name, typename... Pairs>
+Result debug_struct_field8_finish(Name&& name, Pairs&&... pairs) const { return debug_struct_pairs_finish_(std::forward<Name>(name), std::forward<Pairs>(pairs)...); }
 template<typename... Args>
 static Result debug_struct_fields_finish(Args&&...) { return Result::Ok(std::make_tuple()); }
 template<typename... Args>
@@ -1177,6 +1201,14 @@ case U'\t': return "'\\t'";
 default: break;
 }
 return std::string("'") + rusty::detail::utf8_from_char32(ch) + "'";
+} else if constexpr (std::is_pointer_v<Value>
+&& std::is_void_v<std::remove_cv_t<std::remove_pointer_t<Value>>>) {
+/* A `*const ()` / `*const c_void` has no pointee to print: its Debug
+is the address, as Rust's `{:?}` on a raw pointer. */
+char __addr[32];
+std::snprintf(__addr, sizeof __addr, "0x%llx",
+static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(value)));
+return std::string(__addr);
 } else if constexpr (std::is_pointer_v<Value>
 && !std::is_same_v<std::remove_cv_t<std::remove_pointer_t<Value>>, char>) {
 if (value == nullptr) {
@@ -1598,6 +1630,12 @@ bool operator<(const Cow_Borrowed& other) const { return _0 < other._0; }
 struct Cow_Owned {
 rusty::String _0;
 explicit Cow_Owned(rusty::String value) : _0(std::move(value)) {}
+/* A copied owned Cow clones its String (the variant is copyable where a
+Rust `&Cow` binding is held by value, serde_bytes's `AsBytes(b)`). */
+Cow_Owned(const Cow_Owned& other) : _0(other._0.clone()) {}
+Cow_Owned(Cow_Owned&&) noexcept = default;
+Cow_Owned& operator=(const Cow_Owned& other) { _0 = other._0.clone(); return *this; }
+Cow_Owned& operator=(Cow_Owned&&) noexcept = default;
 template<typename Bytes>
 explicit Cow_Owned(Bytes&& bytes)
 requires (!std::is_convertible_v<std::remove_cvref_t<Bytes>, rusty::String>
@@ -1613,6 +1651,26 @@ return std::visit([](const auto& v) -> std::string_view {
 return std::string_view(v._0);
 }, c);
 }
+// Rust's `Cow<B>: Deref<Target = B>`. The erased Cow carries text; its
+// dereference is a view that converts to the target either way a callee
+// spells it — `std::span<const uint8_t>` for a `Cow<[u8]>` reaching a
+// bytes parameter (serde_bytes's `serializer.serialize_bytes(self)`),
+// `std::string_view` for a `Cow<str>`. `deref_if_pointer_like` unboxes
+// through this `operator*` like any Deref wrapper's.
+struct CowDeref {
+std::string_view _v;
+operator std::string_view() const { return _v; }
+operator std::span<const uint8_t>() const {
+return std::span<const uint8_t>(reinterpret_cast<const uint8_t*>(_v.data()), _v.size());
+}
+const char* data() const { return _v.data(); }
+std::size_t size() const { return _v.size(); }
+std::size_t len() const { return _v.size(); }
+bool is_empty() const { return _v.empty(); }
+bool operator==(const CowDeref& other) const { return _v == other._v; }
+auto operator<=>(const CowDeref& other) const { return _v <=> other._v; }
+};
+inline CowDeref operator*(const Cow& c) { return CowDeref{cow_view(c)}; }
 // Rust `cow == "literal"` / cross-variant Cow equality.
 inline bool operator==(const Cow& c, std::string_view s) { return cow_view(c) == s; }
 inline bool operator==(std::string_view s, const Cow& c) { return cow_view(c) == s; }
@@ -2906,14 +2964,42 @@ return false;
 }
 }
 #endif
+// A VIEW (`std::span`, `std::string_view` — recognised by shape, so neither
+// header is required here) IS the Rust reference: it travels by value.
 template<typename T>
-auto deref_ref(const T& value) {
+constexpr bool deref_ref_is_view_v =
+requires(T& v) { typename T::element_type; T::extent; v.subspan(0); }
+|| requires(T& v) { typename T::traits_type; v.remove_prefix(0); v.remove_suffix(0); };
+template<typename T>
+decltype(auto) deref_ref(T&& value) {
+// Rust's `&*x` is a REFERENCE to the target: an lvalue hands its target
+// on by reference (an explicit `-> &Target` return must not dangle); an
+// rvalue's target cannot outlive it, so that one comes out by value. A
+// view comes out by value from either, so the arms of a deduced match
+// (`Either<String, &str>`: `as_str()` beside a `const string_view&`)
+// agree on one category.
 if constexpr (requires { value.as_str(); }) {
 return value.as_str();
-} else if constexpr (requires { *value; }) {
-return *value;
+} else if constexpr (std::is_lvalue_reference_v<T>) {
+if constexpr (requires { *value; }) {
+if constexpr (deref_ref_is_view_v<std::remove_cvref_t<decltype(*value)>>) {
+auto owned = *value;
+return owned;
 } else {
-return value;
+return (*value);
+}
+} else if constexpr (deref_ref_is_view_v<std::remove_cvref_t<T>>) {
+auto owned = value;
+return owned;
+} else {
+return (value);
+}
+} else if constexpr (requires { *value; }) {
+auto owned = *value;
+return owned;
+} else {
+auto owned = std::forward<T>(value);
+return owned;
 }
 }
 template<typename T>
@@ -3115,10 +3201,6 @@ namespace ArcFromSlice_::impl_ {
 template<class T> struct impls_ArcFromSlice<Arc<std::span<const T>, rusty::alloc::Global>> : std::true_type {};
 namespace ArcFromSlice_::impl_ {
 }
-namespace Default_::impl_ {
-    export template<typename T>
-    inline Weak<T, rusty::alloc::Global> default_(Default_::impl_::tag, rusty::self_tag<Weak<T, rusty::alloc::Global>>);
-}
 template<class T> struct impls_Default<Weak<T, rusty::alloc::Global>> : std::true_type {};
 namespace ArcEqIdent_::impl_ {
     export template<typename T, typename A>
@@ -3129,23 +3211,9 @@ namespace ArcEqIdent_::impl_ {
 template<class T, class A> struct impls_ArcEqIdent<Arc<T, A>> : std::true_type {};
 namespace ArcEqIdent_::impl_ {
 }
-namespace Default_::impl_ {
-    export template<typename T>
-    requires (has_Default<T>) inline Arc<T, rusty::alloc::Global> default_(Default_::impl_::tag, rusty::self_tag<Arc<T, rusty::alloc::Global>>);
-}
 template<class T> requires (has_Default<T>) struct impls_Default<Arc<T, rusty::alloc::Global>> : std::true_type {};
-namespace Default_::impl_ {
-    export inline Arc<std::string_view, rusty::alloc::Global> default_(Default_::impl_::tag, rusty::self_tag<Arc<std::string_view, rusty::alloc::Global>>);
-}
 template<> struct impls_Default<Arc<std::string_view, rusty::alloc::Global>> : std::true_type {};
-namespace Default_::impl_ {
-    export inline Arc<rusty::ffi::CStr, rusty::alloc::Global> default_(Default_::impl_::tag, rusty::self_tag<Arc<rusty::ffi::CStr, rusty::alloc::Global>>);
-}
 template<> struct impls_Default<Arc<rusty::ffi::CStr, rusty::alloc::Global>> : std::true_type {};
-namespace Default_::impl_ {
-    export template<typename T>
-    inline Arc<std::span<const T>, rusty::alloc::Global> default_(Default_::impl_::tag, rusty::self_tag<Arc<std::span<const T>, rusty::alloc::Global>>);
-}
 template<class T> struct impls_Default<Arc<std::span<const T>, rusty::alloc::Global>> : std::true_type {};
 namespace Default_::impl_ {
     export template<typename T>
@@ -3482,13 +3550,14 @@ struct Arc {
         this->_rusty_forgotten = other._rusty_forgotten;
         other._rusty_forgotten = true;
     }
-    Arc& operator=(const Arc& other) { if (this != &other) { this->~Arc(); new (this) Arc(other.clone()); } return *this; }
+    Arc& operator=(const Arc& other) { if (this != &other) { Arc _rusty_rhs(other.clone()); this->~Arc(); new (this) Arc(std::move(_rusty_rhs)); } return *this; }
     Arc& operator=(Arc&& other) noexcept {
         if (this == &other) {
             return *this;
         }
+        Arc _rusty_rhs(std::move(other));
         this->~Arc();
-        new (this) Arc(std::move(other));
+        new (this) Arc(std::move(_rusty_rhs));
         return *this;
     }
     void rusty_mark_forgotten() const noexcept { _rusty_forgotten = true; rusty::detail::mark_forgotten_if_supported(this->ptr); rusty::detail::mark_forgotten_if_supported(this->phantom); rusty::detail::mark_forgotten_if_supported(this->alloc); }
@@ -3608,12 +3677,12 @@ struct Arc {
     }
     template<typename R>
     static auto try_map(Arc<T, A> this_, auto&& f) {
-        if (((rusty::mem::size_of<T>() == rusty::mem::size_of<typename R::Output>()) && (rusty::mem::align_of<T>() == rusty::mem::align_of<typename R::Output>())) && std::remove_cvref_t<decltype(this_)>::is_unique(this_)) {
+        if (((rusty::mem::size_of<T>() == rusty::mem::size_of<typename std::remove_pointer_t<std::remove_cvref_t<R>>::Output>()) && (rusty::mem::align_of<T>() == rusty::mem::align_of<typename std::remove_pointer_t<std::remove_cvref_t<R>>::Output>())) && std::remove_cvref_t<decltype(this_)>::is_unique(this_)) {
             // @unsafe
             {
                 const auto ptr_shadow1 = std::remove_cvref_t<decltype(this_)>::into_raw(std::move(this_));
                 const auto value = rusty::ptr::read(ptr_shadow1);
-                auto allocation = Arc<T>::from_raw(reinterpret_cast<std::add_pointer_t<std::add_const_t<rusty::MaybeUninit<typename R::Output>>>>(ptr_shadow1));
+                auto allocation = Arc<T>::from_raw(reinterpret_cast<std::add_pointer_t<std::add_const_t<rusty::MaybeUninit<typename std::remove_pointer_t<std::remove_cvref_t<R>>::Output>>>>(ptr_shadow1));
                 ([&](auto&& __w, auto&& __v) -> decltype(auto) { if constexpr (requires { std::forward<decltype(__w)>(__w).write_(std::forward<decltype(__v)>(__v)); }) { return std::forward<decltype(__w)>(__w).write_(std::forward<decltype(__v)>(__v)); } else { return std::forward<decltype(__w)>(__w).write(std::forward<decltype(__v)>(__v)); } })(std::remove_cvref_t<decltype(allocation)>::get_mut_unchecked(allocation), RUSTY_TRY(f(value)));
                 return /* TODO transpiler: unlowered try-block expression */ rusty::intrinsics::unreachable_panic();
             }
@@ -3945,8 +4014,9 @@ return reinterpret_cast<std::add_pointer_t<ArcInner<std::span<const rusty::Maybe
             if (this == &other) {
                 return *this;
             }
+            Guard _rusty_rhs(std::move(other));
             this->~Guard();
-            new (this) Guard(std::move(other));
+            new (this) Guard(std::move(_rusty_rhs));
             return *this;
         }
         void rusty_mark_forgotten() const noexcept { _rusty_forgotten = true; rusty::detail::mark_forgotten_if_supported(this->mem); rusty::detail::mark_forgotten_if_supported(this->elems); rusty::detail::mark_forgotten_if_supported(this->layout); rusty::detail::mark_forgotten_if_supported(this->n_elems); }
@@ -4228,11 +4298,13 @@ protected:
 namespace {
 template <class T, class A, class U> class ArcEqIdentAdapter final : public ArcEqIdent<T, A> {
     U value_;
+    decltype(auto) rusty_target() { if constexpr (!has_ArcEqIdent<U> && requires { value_.operator->(); *value_; }) { return (*value_); } else { return (value_); } }
+    decltype(auto) rusty_target() const { if constexpr (!has_ArcEqIdent<U> && requires { value_.operator->(); *value_; }) { return (*value_); } else { return (value_); } }
 public:
     ArcEqIdentAdapter(U v) : value_(std::move(v)) {}
     ArcEqIdentAdapter(ArcEqIdentAdapter&& other) : value_(std::move(other.value_)) {}
-    bool eq(const Arc<T, A>& other) const override { if constexpr (requires { ArcEqIdent_::eq(value_, other, rusty::tag<T, A>{}); }) { return ArcEqIdent_::eq(value_, other, rusty::tag<T, A>{}); } else if constexpr (requires { value_.rusty_ArcEqIdent_eq(other); }) { return value_.rusty_ArcEqIdent_eq(other); } else { return value_.eq(other); } }
-    bool ne(const Arc<T, A>& other) const override { if constexpr (requires { ArcEqIdent_::ne(value_, other, rusty::tag<T, A>{}); }) { return ArcEqIdent_::ne(value_, other, rusty::tag<T, A>{}); } else if constexpr (requires { value_.rusty_ArcEqIdent_ne(other); }) { return value_.rusty_ArcEqIdent_ne(other); } else { return value_.ne(other); } }
+    bool eq(const Arc<T, A>& other) const override { if constexpr (requires { ArcEqIdent_::eq(rusty_target(), other, rusty::tag<T, A>{}); }) { return ArcEqIdent_::eq(rusty_target(), other, rusty::tag<T, A>{}); } else if constexpr (requires { rusty_target().rusty_ArcEqIdent_eq(other); }) { return rusty_target().rusty_ArcEqIdent_eq(other); } else { return rusty_target().eq(other); } }
+    bool ne(const Arc<T, A>& other) const override { if constexpr (requires { ArcEqIdent_::ne(rusty_target(), other, rusty::tag<T, A>{}); }) { return ArcEqIdent_::ne(rusty_target(), other, rusty::tag<T, A>{}); } else if constexpr (requires { rusty_target().rusty_ArcEqIdent_ne(other); }) { return rusty_target().rusty_ArcEqIdent_ne(other); } else { return rusty_target().ne(other); } }
 };
 template <class T, class A, class U> class ArcEqIdentAdapterRef final : public ArcEqIdent<T, A> {
     const U& value_;
@@ -4284,13 +4356,14 @@ struct Weak {
         this->_rusty_forgotten = other._rusty_forgotten;
         other._rusty_forgotten = true;
     }
-    Weak& operator=(const Weak& other) { if (this != &other) { this->~Weak(); new (this) Weak(other.clone()); } return *this; }
+    Weak& operator=(const Weak& other) { if (this != &other) { Weak _rusty_rhs(other.clone()); this->~Weak(); new (this) Weak(std::move(_rusty_rhs)); } return *this; }
     Weak& operator=(Weak&& other) noexcept {
         if (this == &other) {
             return *this;
         }
+        Weak _rusty_rhs(std::move(other));
         this->~Weak();
-        new (this) Weak(std::move(other));
+        new (this) Weak(std::move(_rusty_rhs));
         return *this;
     }
     void rusty_mark_forgotten() const noexcept { _rusty_forgotten = true; rusty::detail::mark_forgotten_if_supported(this->ptr); rusty::detail::mark_forgotten_if_supported(this->alloc); }
@@ -4463,8 +4536,9 @@ struct UniqueArcUninit {
         if (this == &other) {
             return *this;
         }
+        UniqueArcUninit _rusty_rhs(std::move(other));
         this->~UniqueArcUninit();
-        new (this) UniqueArcUninit(std::move(other));
+        new (this) UniqueArcUninit(std::move(_rusty_rhs));
         return *this;
     }
     void rusty_mark_forgotten() const noexcept { _rusty_forgotten = true; rusty::detail::mark_forgotten_if_supported(this->ptr); rusty::detail::mark_forgotten_if_supported(this->layout_for_value); rusty::detail::mark_forgotten_if_supported(this->alloc); }
@@ -4560,8 +4634,9 @@ struct UniqueArc {
         if (this == &other) {
             return *this;
         }
+        UniqueArc _rusty_rhs(std::move(other));
         this->~UniqueArc();
-        new (this) UniqueArc(std::move(other));
+        new (this) UniqueArc(std::move(_rusty_rhs));
         return *this;
     }
     void rusty_mark_forgotten() const noexcept { _rusty_forgotten = true; rusty::detail::mark_forgotten_if_supported(this->ptr); rusty::detail::mark_forgotten_if_supported(this->_marker); rusty::detail::mark_forgotten_if_supported(this->_marker2); rusty::detail::mark_forgotten_if_supported(this->alloc); }
@@ -4634,12 +4709,12 @@ struct UniqueArc {
     }
     template<typename R>
     static auto try_map(UniqueArc<T, A> this_, auto&& f) {
-        if (((rusty::mem::size_of<T>() == rusty::mem::size_of<typename R::Output>()) && (rusty::mem::align_of<T>() == rusty::mem::align_of<typename R::Output>())) && (std::remove_cvref_t<decltype(this_)>::weak_count(this_) == static_cast<size_t>(0))) {
+        if (((rusty::mem::size_of<T>() == rusty::mem::size_of<typename std::remove_pointer_t<std::remove_cvref_t<R>>::Output>()) && (rusty::mem::align_of<T>() == rusty::mem::align_of<typename std::remove_pointer_t<std::remove_cvref_t<R>>::Output>())) && (std::remove_cvref_t<decltype(this_)>::weak_count(this_) == static_cast<size_t>(0))) {
             // @unsafe
             {
                 const auto ptr_shadow1 = std::remove_cvref_t<decltype(this_)>::into_raw(std::move(this_));
                 const auto value = rusty::ptr::read(ptr_shadow1);
-                auto allocation = UniqueArc<T, rusty::alloc::Global>::from_raw(reinterpret_cast<std::add_pointer_t<std::add_const_t<rusty::MaybeUninit<typename R::Output>>>>(ptr_shadow1));
+                auto allocation = UniqueArc<T, rusty::alloc::Global>::from_raw(reinterpret_cast<std::add_pointer_t<std::add_const_t<rusty::MaybeUninit<typename std::remove_pointer_t<std::remove_cvref_t<R>>::Output>>>>(ptr_shadow1));
                 ([&](auto&& __w, auto&& __v) -> decltype(auto) { if constexpr (requires { std::forward<decltype(__w)>(__w).write_(std::forward<decltype(__v)>(__v)); }) { return std::forward<decltype(__w)>(__w).write_(std::forward<decltype(__v)>(__v)); } else { return std::forward<decltype(__w)>(__w).write(std::forward<decltype(__v)>(__v)); } })(allocation, RUSTY_TRY(f(std::move(value))));
                 return /* TODO transpiler: unlowered try-block expression */ rusty::intrinsics::unreachable_panic();
             }
@@ -4817,7 +4892,7 @@ T& Arc<T, A>::make_mut(Arc<T, A>& this_) {
 // UFCS trait migration: free functions for `impl ArcFromSlice for ...`
 namespace ArcFromSlice_::impl_ {
     export template<typename T>
-    inline Arc<std::span<const T>> from_slice(ArcFromSlice_::impl_::tag, rusty::self_tag<Arc<std::span<const T>>>, std::span<const T> v, rusty::tag<T>) {
+    inline Arc<std::span<const T>, rusty::alloc::Global> from_slice(ArcFromSlice_::impl_::tag, rusty::self_tag<Arc<std::span<const T>, rusty::alloc::Global>>, std::span<const T> v, rusty::tag<T>) {
         using Self = Arc<std::span<const T>>;
         // @unsafe
         {
@@ -4828,15 +4903,6 @@ namespace ArcFromSlice_::impl_ {
 }
 // UFCS trait migration: free functions for `impl ArcFromSlice for ...`
 namespace ArcFromSlice_::impl_ {
-}
-// UFCS trait migration: free functions for `impl Default for ...`
-namespace Default_::impl_ {
-    export template<typename T>
-    inline Weak<T> default_(Default_::impl_::tag, rusty::self_tag<Weak<T>>) {
-        using Self = Weak<T>;
-        return Weak<T>::new_();
-    }
-
 }
 // UFCS trait migration: free functions for `impl ArcEqIdent for ...`
 namespace ArcEqIdent_::impl_ {
@@ -4859,44 +4925,7 @@ namespace ArcEqIdent_::impl_ {
 // UFCS trait migration: free functions for `impl Default for ...`
 namespace Default_::impl_ {
     export template<typename T>
-    requires (has_Default<T>) inline Arc<T> default_(Default_::impl_::tag, rusty::self_tag<Arc<T>>) {
-        using Self = Arc<T>;
-        // @unsafe
-        {
-            return Self::from_inner(rusty::from_into<rusty::ptr::NonNull<ArcInner<T>>>((rusty::Box<rusty::MaybeUninit<ArcInner<T>>>::write_(rusty::Box<rusty::MaybeUninit<ArcInner<T>>>::new_uninit(), ArcInner<T>{.strong = rusty::sync::atomic::AtomicUsize::new_(1), .weak = rusty::sync::atomic::AtomicUsize::new_(1), .data = rusty::default_like<T>()})).leak()));
-        }
-    }
-
-}
-// UFCS trait migration: free functions for `impl Default for ...`
-namespace Default_::impl_ {
-    export inline Arc<std::string_view> default_(Default_::impl_::tag, rusty::self_tag<Arc<std::string_view>>) {
-        // patcher: static-slice Default (STATIC_INNER_SLICE raw-pointer casts) not ported
-        rusty::panic::do_panic("Arc<std::string_view>::default() is not ported");
-    }
-
-}
-// UFCS trait migration: free functions for `impl Default for ...`
-namespace Default_::impl_ {
-    export inline Arc<rusty::ffi::CStr> default_(Default_::impl_::tag, rusty::self_tag<Arc<rusty::ffi::CStr>>) {
-        // patcher: static-slice Default (STATIC_INNER_SLICE raw-pointer casts) not ported
-        rusty::panic::do_panic("Arc<rusty::ffi::CStr>::default() is not ported");
-    }
-
-}
-// UFCS trait migration: free functions for `impl Default for ...`
-namespace Default_::impl_ {
-    export template<typename T>
-    inline Arc<std::span<const T>> default_(Default_::impl_::tag, rusty::self_tag<Arc<std::span<const T>>>) {
-        // patcher: static-slice Default (STATIC_INNER_SLICE raw-pointer casts) not ported
-        rusty::panic::do_panic("Arc<std::span<const T>>::default() is not ported");
-    }
-
-}
-// UFCS trait migration: free functions for `impl Default for ...`
-namespace Default_::impl_ {
-    export template<typename T>
-    inline rusty::pin::Pin<Arc<T>> default_(Default_::impl_::tag, rusty::self_tag<rusty::pin::Pin<Arc<T>>>) {
+    inline rusty::pin::Pin<Arc<T, rusty::alloc::Global>> default_(Default_::impl_::tag, rusty::self_tag<rusty::pin::Pin<Arc<T, rusty::alloc::Global>>>) {
         using Self = rusty::pin::Pin<Arc<T>>;
         // @unsafe
         {
@@ -4908,7 +4937,7 @@ namespace Default_::impl_ {
 // UFCS trait migration: free functions for `impl ToArcSlice for ...`
 namespace ToArcSlice_::impl_ {
     export template<typename T, typename I>
-    inline Arc<std::span<const T>> to_arc_slice(ToArcSlice_::impl_::tag, I self_, rusty::tag<T>) {
+    inline Arc<std::span<const T>, rusty::alloc::Global> to_arc_slice(ToArcSlice_::impl_::tag, I self_, rusty::tag<T>) {
         using Self = std::remove_reference_t<decltype(self_)>;
         return rusty::from_into<Arc<std::span<const T>>>(::rusty::port::vec::Vec<T>::from_iter(self_));
     }
