@@ -3,10 +3,12 @@
 
 Same shape as docs/cell_port/post_transpile_patch.py: each patch
 addresses a specific cluster of errors documented in STATUS.md.
-Idempotent — rerunning detects already-applied patches and skips.
+Not fully idempotent (the orphan-impl wrap and one comment rewrite apply
+again on a second run): run it once, on fresh transpiler output.
 
 Usage:
     python3 post_transpile_patch.py <cpp_out_dir>
+    python3 post_transpile_patch.py --check-drop-paths <patched_dir>   # read-only
 """
 
 import re
@@ -512,70 +514,28 @@ def patch_layout_field_access(cpp_out: Path) -> int:
     return 0
 
 
-def patch_weak_destructor(cpp_out: Path) -> int:
-    """`~Weak() noexcept(false)` body uses an if-let-else with a
-    bare `return` in expression position, emitted as
-    `_iflet_value0.emplace(return)` which doesn't parse. Replace
-    the whole body with an early-return-on-None pattern.
-    """
-    path = cpp_out / RC_FILE
-    if not path.exists():
-        return 0
-    lines = path.read_text().splitlines(keepends=True)
-    n = len(lines)
-    out: list[str] = []
-    i = 0
-    changed = False
-    while i < n:
-        ln = lines[i]
-        if "~Weak() noexcept(false) {" in ln:
-            indent_match = re.match(r"^(\s*)", ln)
-            indent = indent_match.group(1) if indent_match else "    "
-            # Walk balanced braces from `{` on this line.
-            brace_col = ln.rfind("{")
-            depth = 0
-            j = i
-            k = brace_col
-            end_line = -1
-            while j < n:
-                chars = lines[j]
-                while k < len(chars):
-                    ch = chars[k]
-                    if ch == "{":
-                        depth += 1
-                    elif ch == "}":
-                        depth -= 1
-                        if depth == 0:
-                            end_line = j
-                            break
-                    k += 1
-                if end_line >= 0:
-                    break
-                j += 1
-                k = 0
-            if end_line >= 0:
-                out.append(f"{indent}~Weak() noexcept(false) {{\n")
-                out.append(f"{indent}    if (_rusty_forgotten) {{ return; }}\n")
-                out.append(f"{indent}    auto&& _scrutinee = this->inner();\n")
-                out.append(f"{indent}    if (!_scrutinee.is_some()) {{ return; }}\n")
-                out.append(f"{indent}    auto&& inner = _scrutinee.unwrap();\n")
-                out.append(f"{indent}    inner.dec_weak();\n")
-                out.append(f"{indent}}}\n")
-                i = end_line + 1
-                changed = True
-                continue
-        out.append(ln)
-        i += 1
-    if changed:
-        path.write_text("".join(out))
-        return 1
-    return 0
+# `impl Drop for Weak` is deliberately NOT patched any more. A rule here used
+# to replace the whole `~Weak()` body (the transpiler lowered rc.rs's
+# `let inner = if let Some(inner) = self.inner() { inner } else { return };`
+# to `_iflet_value0.emplace(return)`), and the replacement stopped after
+# `inner.dec_weak()`: it never freed the RcInner block when the weak count
+# reached zero. Rc's last drop frees through drop_slow's temporary Weak, so
+# every Rc allocation of the port leaked. ee176106 fixed the VENDORED FILE by
+# hand ("Port fix (was a leak)") without fixing this rule, and the 1feb432b
+# re-vendoring, which regenerates from transpiler + patcher alone, silently
+# dropped the fix again. The transpiler now lowers a diverging else branch as
+# a statement, so its ~Weak is rc.rs's: decrement, and deallocate through
+# `self.alloc` when the weak count is 0. check_drop_paths() below refuses an
+# output whose ~Weak (or any other block-freeing path) lost that.
 
 
 def patch_uniquerc_destructor(cpp_out: Path) -> int:
-    """`~UniqueRc()` calls `(*this).deref_mut()` but `UniqueRc<T,A>`
-    doesn't expose `deref_mut`. Replace with `this->ptr.as_ptr()`
-    which produces a `T*` suitable for `drop_in_place`.
+    """`~UniqueRc()` calls `(*this).deref_mut()` (rc.rs:
+    `drop_in_place(DerefMut::deref_mut(self))`), but the port's `UniqueRc`
+    exposes the value through `operator*`, not `deref_mut`. Destroy the
+    VALUE in place, as drop_slow does. (The rule used to pass
+    `this->ptr.as_ptr()`, an `RcInner<T>*`: that destroyed the counters too
+    and then read the weak count out of the destroyed object.)
     """
     path = cpp_out / RC_FILE
     if not path.exists():
@@ -584,7 +544,7 @@ def patch_uniquerc_destructor(cpp_out: Path) -> int:
     original = text
     text = re.sub(
         r"drop_in_place\(\(\*this\)\.deref_mut\(\)\);",
-        "drop_in_place(this->ptr.as_ptr());",
+        "rusty::ptr::drop_in_place(&(*rusty::as_ptr(this->ptr)).value);",
         text,
     )
     if text != original:
@@ -737,44 +697,53 @@ def patch_nonnull_auto_static_calls(cpp_out: Path) -> int:
     return 0
 
 
-def patch_drop_slow_weak_ctor(cpp_out: Path) -> int:
-    """`drop_slow()` body: `Weak<T, A>(this->ptr, &this->alloc)` —
-    transpiler emits `&` (address-of) where the Rust source borrowed
-    `&self.alloc`, but the `Weak` constructor takes `A` by VALUE.
-    Pass a fresh `A{}` instead (works for `Global`; any stateful
-    allocator would need a real clone).
+DROP_SLOW_BODY = """        // Port: rc.rs builds `let _weak = Weak { ptr: self.ptr, alloc:
+        // &self.alloc };`, a `Weak<T, &A>` that BORROWS the Rc's allocator and,
+        // going out of scope (also while T's destructor unwinds), drops the
+        // implicit weak reference and frees the block when it was the last.
+        // The port's `Weak<T, A>` owns its allocator, so a temporary one needs
+        // either a clone (A: Clone, which `Drop for Rc` does not require) or a
+        // default-constructed allocator (the wrong one). This guard is that
+        // borrowed Weak's drop, through the Rc's own allocator.
+        struct DropSlowWeak {
+            Rc& rc;
+            ~DropSlowWeak() noexcept(false) {
+                rc.inner().dec_weak();
+                if (rc.inner().weak.get() == 0) {
+                    rusty::deref_call(rc.alloc, rusty::detail::__mdisp_deallocate{}, rusty::ptr::cast(rc.ptr), Layout::for_value(*rusty::as_ptr(rc.ptr)));
+                }
+            }
+        };
+        const DropSlowWeak _weak{*this};
+        // @unsafe
+        {
+            rusty::ptr::drop_in_place(&(*rusty::as_ptr(this->ptr)).value);
+        }
+"""
 
-    Also: `rusty::clone(this->alloc)` in `clone()` is ambiguous on
-    the `Global` allocator (two overloads match). Substitute `A{}`
-    at the same call shape.
+
+def patch_drop_slow_weak_ctor(cpp_out: Path) -> int:
+    """`drop_slow()`: the transpiler emits rc.rs's temporary Weak as
+    `Weak<T, A>(this->ptr, &this->alloc)`, the address of the allocator where
+    the port's Weak takes one by value. Replace the body with DROP_SLOW_BODY,
+    a guard that borrows the Rc's allocator as rc.rs's `Weak<T, &A>` does.
+
+    History: this rule first passed a default-constructed `A{}` (the wrong
+    allocator for a stateful A) and also rewrote every
+    `rusty::clone(this->alloc)` / `rusty::clone(this_.alloc)` /
+    `rusty::clone(other.alloc)` to `A{}` (rusty::clone was ambiguous on
+    `Global` then; it no longer is), which silently swapped a stateful
+    allocator for a default one in Rc::clone, downgrade, upgrade and
+    Weak::clone. Those calls are left as the transpiler emits them. Then it
+    passed `rusty::clone(this->alloc)`, which made dropping an Rc require a
+    copyable allocator.
     """
     path = cpp_out / RC_FILE
     if not path.exists():
         return 0
     text = path.read_text()
     original = text
-    text = re.sub(
-        r"Weak<T, A>\(this->ptr, &this->alloc\)",
-        "Weak<T, A>(this->ptr, A{})",
-        text,
-    )
-    text = re.sub(
-        r"rusty::clone\(this->alloc\)",
-        "A{}",
-        text,
-    )
-    # Same pattern with `this_.alloc` (Rust `&self` lowered to a
-    # `this_` parameter on static methods) and `other.alloc`.
-    text = re.sub(
-        r"rusty::clone\(this_\.alloc\)",
-        "A{}",
-        text,
-    )
-    text = re.sub(
-        r"rusty::clone\(other\.alloc\)",
-        "A{}",
-        text,
-    )
+    text = _require_fn_body(text, r"^    void drop_slow\(\) \{$", DROP_SLOW_BODY, "    }", "drop_slow")
     if text != original:
         path.write_text(text)
         return 1
@@ -965,9 +934,10 @@ def patch_cow_stub(cpp_out: Path) -> int:
 # ---------------------------------------------------------------------------
 VENDORED_FROM_BOX_IN_BODY = """        // Port: move the boxed value into a fresh Rc allocation (the
         // Rust byte-relocation dance needs Box raw-parts APIs the port
-        // Box does not expose). Global-allocator paths only.
+        // Box does not expose). The Rc is allocated from a clone of the
+        // Box's allocator, as rc.rs allocates it from the Box's own.
         T value = std::move(rusty::detail::deref_if_pointer_like(src));
-        return Rc<T, A>::new_in(std::move(value), A{});
+        return Rc<T, A>::new_in(std::move(value), rusty::clone(src.allocator()));
 """
 VENDORED_UNIQUE_RC_NEW_IN_BODY = """        // Port: route through the healthy Rc allocation path, then
         // rewire the counters to UniqueRc's invariant (strong=0,
@@ -978,20 +948,33 @@ VENDORED_UNIQUE_RC_NEW_IN_BODY = """        // Port: route through the healthy R
         A alloc_out = rusty::ptr::read(&rc_.alloc);
         return UniqueRc<T, A>(std::move(rc_.ptr), rusty::PhantomData<RcInner<T>>{}, rusty::PhantomData<std::add_pointer_t<T>>{}, std::move(alloc_out));
 """
-VENDORED_MAKE_MUT_BODY = """        auto size_of_val = sizeof(decltype(rusty::detail::deref_if_pointer_like(this_)));
-        if (Rc<T, rusty::alloc::Global>::strong_count(this_) != static_cast<size_t>(1)) {
-            this_ = Rc<std::remove_cvref_t<decltype((rusty::detail::deref_if_pointer_like(this_)))>, std::remove_cvref_t<decltype((A{}))>>::clone_from_ref_in(rusty::detail::deref_if_pointer_like(this_), A{});
-        } else if (Rc<T, rusty::alloc::Global>::weak_count(this_) != static_cast<size_t>(0)) {
-            // Port NOTE: Rust MOVES the value into a fresh allocation
-            // byte-wise; the port copy-constructs instead (the old
-            // value's destructor consequently never runs — same
-            // observable counts, extra copy). Raw-layout APIs the
-            // byte dance needs are not in the port.
-            Rc<T, A> fresh = Rc<T, A>::new_in(T(rusty::detail::deref_if_pointer_like(this_)), A{});
+VENDORED_MAKE_MUT_BODY = """        if (Rc<T, A>::strong_count(this_) != static_cast<size_t>(1)) {
+            // Shared: clone the value into a fresh allocation from a clone
+            // of the same allocator (rc.rs: clone_from_ref_in(&**this,
+            // this.alloc.clone())).
+            this_ = Rc<T, A>::clone_from_ref_in(rusty::detail::deref_if_pointer_like(this_), rusty::clone(this_.alloc));
+        } else if (Rc<T, A>::weak_count(this_) != static_cast<size_t>(0)) {
+            // Only Weaks share it: rc.rs moves the value's bytes into a fresh
+            // allocation and leaves the old block to the Weaks (strong 0, so
+            // they no longer upgrade; the last one frees it). The port has no
+            // byte relocation, so it move-constructs the value into the fresh
+            // block and then destroys the moved-from value in place: the value
+            // is destroyed exactly once and the old block holds no live
+            // object. (The port used to copy-construct here, and the old
+            // value's destructor never ran.)
+            RcInner<T>* old = rusty::as_ptr(this_.ptr);
+            Rc<T, A> fresh = Rc<T, A>::new_in(std::move(old->value), rusty::clone(this_.alloc));
             // @unsafe
             {
+                rusty::ptr::drop_in_place(&old->value);
                 this_.inner().dec_strong();
                 this_.inner().dec_weak();
+                // rc.rs's `ptr::write(this, ..)` overwrites the old Rc without
+                // dropping it, so the old Rc's allocator (already cloned into
+                // the fresh one) is never dropped: an allocator instance leak,
+                // invisible for Global. The port destroys it first, then
+                // writes the fresh Rc over the dead object.
+                std::destroy_at(std::addressof(this_.alloc));
                 rusty::ptr::write(&this_, std::move(fresh));
             }
         }
@@ -1004,16 +987,35 @@ VENDORED_CLONE_FROM_REF_IN_BODY = """        // Port: Clone::clone == copy-const
         // byte-clone dance needs raw-layout APIs the port lacks.
         return Rc<T, A>::new_in(T(value), std::move(alloc));
 """
-VENDORED_TRY_NEW_IN_BODY = """        // Port: allocate via the healthy Box path (Global-only; the
-        // Box raw-parts machinery the original used is not in the
-        // port Box).
-        (void)alloc;
+VENDORED_TRY_NEW_IN_BODY = """        // Port: rc.rs does `Box::into_unique(Box::try_new_in(RcInner { .. },
+        // alloc)?)`; the port Box has no into_unique, so the RcInner is
+        // allocated through `alloc` directly, as Box::try_new_in would, and
+        // the Rc keeps `alloc`: the last Weak frees the block through it.
+        // (The port used to allocate through Global and keep a
+        // default-constructed allocator, so a custom allocator's block was
+        // freed through a default instance.)
+        constexpr auto layout = rusty::alloc::Layout::for_value<RcInner<T>>();
+        auto mem = alloc.allocate(layout);
+        if (mem.is_err()) {
+            return rusty::Result<Rc<T, A>, rusty::alloc::AllocError>::Err(rusty::alloc::AllocError{});
+        }
+        auto* inner = ::new (static_cast<void*>(std::move(mem).unwrap().as_ptr())) RcInner<T>{.strong = rusty::Cell<size_t>::new_(static_cast<size_t>(1)), .weak = rusty::Cell<size_t>::new_(static_cast<size_t>(1)), .value = std::move(value)};
         return rusty::Result<Rc<T, A>, rusty::alloc::AllocError>::Ok(
-            Rc<T, A>::from_inner_in(
-                rusty::from_into<rusty::ptr::NonNull<RcInner<T>>>((rusty::Box<RcInner<T>>::new_(RcInner<T>{.strong = rusty::Cell<size_t>::new_(static_cast<size_t>(1)), .weak = rusty::Cell<size_t>::new_(static_cast<size_t>(1)), .value = std::move(value)})).leak()),
-                A{}));
+            Rc<T, A>::from_inner_in(rusty::ptr::NonNull<RcInner<T>>::new_unchecked(inner), std::move(alloc)));
 """
-VENDORED_TRY_UNWRAP_BODY = """        if (Rc<T, rusty::alloc::Global>::strong_count(this_) == static_cast<size_t>(1)) {
+VENDORED_TRY_CLONE_FROM_REF_IN_BODY = """        // Port (ee176106's hand fix, lost by the 1feb432b re-vendoring):
+        // Clone::clone == copy-construct, as clone_from_ref_in; the
+        // UniqueRcUninit clone_to_uninit dance does not compile in the port.
+        return Rc<T, A>::try_new_in(T(value), std::move(alloc));
+"""
+VENDORED_WEAK_DEFAULT_CTOR = """    // Port (hand-written-Weak compatibility, b00442e5; lost by the 1feb432b
+    // re-vendoring): a default-constructed Weak is `Weak::new()`, the
+    // dangling sentinel that never upgrades and frees nothing (rc.rs:
+    // `impl<T> Default for Weak<T>`). C++ consumers declare `Weak<T> w{};`.
+    Weak() requires std::is_default_constructible_v<A>
+        : Weak(rusty::ptr::NonNull<RcInner<T>>::without_provenance(rusty::num::NonZero<size_t>(std::numeric_limits<size_t>::max())), A{}) {}
+"""
+VENDORED_TRY_UNWRAP_BODY = """        if (Rc<T, A>::strong_count(this_) == static_cast<size_t>(1)) {
             auto this_shadow1 = rusty::mem::manually_drop_new(std::move(this_));
             Rc<T, A>& rc_ = *this_shadow1;
             T val = rusty::ptr::read(const_cast<std::add_pointer_t<T>>(Rc<T, A>::as_ptr(rc_)));
@@ -1090,43 +1092,89 @@ def _replace_fn_body(text: str, sig_re: str, new_body: str, close: str) -> tuple
     return text[:start + 1] + new_body + text[end + 1:], True
 
 
+class PatchAnchorMissing(Exception):
+    """A rule that MUST apply found nothing to apply to. A silent no-op is how
+    the hand fixes were lost before (see check_drop_paths)."""
+
+
+def _require_fn_body(text: str, sig_re: str, new_body: str, close: str, name: str) -> str:
+    """_replace_fn_body, but the signature must exist: already applied is
+    fine, missing is an error, not a skip."""
+    if not re.search(sig_re, text, flags=re.M):
+        raise PatchAnchorMissing(f"{name}: signature not found: {sig_re}")
+    text, _ = _replace_fn_body(text, sig_re, new_body, close)
+    return text
+
+
+def _require_replace(text: str, old: str, new: str, name: str) -> str:
+    """Replace the one occurrence of `old` by `new`; already applied is fine."""
+    if old not in text and new in text:
+        return text
+    if text.count(old) != 1:
+        raise PatchAnchorMissing(
+            f"{name}: expected one occurrence, found {text.count(old)}: {old.strip()[:100]}")
+    return text.replace(old, new, 1)
+
+
 def patch_vendored_hand_ports(cpp_out: Path) -> int:
     path = cpp_out / RC_FILE
     if not path.exists():
         return 0
     text = path.read_text()
     original = text
-    text, _ = _replace_fn_body(text, r"^    static Rc<T, A> from_box_in\(rusty::Box<T, A> src\) \{$",
-                               VENDORED_FROM_BOX_IN_BODY, "    }")
-    text, _ = _replace_fn_body(text, r"^    static UniqueRc<T, A> new_in\(T value, A alloc\) \{$",
-                               VENDORED_UNIQUE_RC_NEW_IN_BODY, "    }")
+    text = _require_fn_body(text, r"^    static Rc<T, A> from_box_in\(rusty::Box<T, A> src\) \{$",
+                            VENDORED_FROM_BOX_IN_BODY, "    }", "from_box_in")
+    text = _require_fn_body(text, r"^    static UniqueRc<T, A> new_in\(T value, A alloc\) \{$",
+                            VENDORED_UNIQUE_RC_NEW_IN_BODY, "    }", "UniqueRc::new_in")
     # try_new_in: the Box raw-parts dance (`Box::into_unique(Box::try_new_in(..)?)`)
-    # — the port Box has no such API; the vendored body allocates via
-    # Box::new_().leak(). (Its `decltype((RUSTY_TRY_INTO(..)))` owner spelling
+    # — the port Box has no such API; the vendored body allocates through
+    # `alloc` itself. (Its `decltype((RUSTY_TRY_INTO(..)))` owner spelling
     # also crashed clang 22's BMI reader.)
-    text, _ = _replace_fn_body(text, r"^    static rusty::Result<Rc<T, A>, rusty::alloc::AllocError> try_new_in\(T value, A alloc\) \{$",
-                               VENDORED_TRY_NEW_IN_BODY, "    }")
+    text = _require_fn_body(text, r"^    static rusty::Result<Rc<T, A>, rusty::alloc::AllocError> try_new_in\(T value, A alloc\) \{$",
+                            VENDORED_TRY_NEW_IN_BODY, "    }", "try_new_in")
     # try_unwrap: `ptr::read(&**this)` / `this.inner()` over the ManuallyDrop
     # shadow — the emitter drops the ManuallyDrop deref on method receivers
     # and on `&**x` (transpiler follow-up); the vendored body binds the Rc&.
-    text, _ = _replace_fn_body(text, r"^    static rusty::Result<T, Rc<T, A>> try_unwrap\(Rc<T, A> this_\) \{$",
-                               VENDORED_TRY_UNWRAP_BODY, "    }")
-    # make_mut / clone_from_ref_in are defined OUT OF LINE by the 2026
-    # transpiler; the body text is indentation-agnostic.
-    text, _ = _replace_fn_body(text, r"^T& Rc<T, A>::make_mut\(Rc<T, A>& this_\) \{$",
-                               VENDORED_MAKE_MUT_BODY, "}")
-    text, _ = _replace_fn_body(text, r"^Rc<T, A> Rc<T, A>::clone_from_ref_in\(const T& value, A alloc\) \{$",
-                               VENDORED_CLONE_FROM_REF_IN_BODY, "}")
+    text = _require_fn_body(text, r"^    static rusty::Result<T, Rc<T, A>> try_unwrap\(Rc<T, A> this_\) \{$",
+                            VENDORED_TRY_UNWRAP_BODY, "    }", "try_unwrap")
+    # make_mut / clone_from_ref_in / try_clone_from_ref_in are defined OUT OF
+    # LINE by the 2026 transpiler; the body text is indentation-agnostic.
+    text = _require_fn_body(text, r"^T& Rc<T, A>::make_mut\(Rc<T, A>& this_\) \{$",
+                            VENDORED_MAKE_MUT_BODY, "}", "make_mut")
+    text = _require_fn_body(text, r"^Rc<T, A> Rc<T, A>::clone_from_ref_in\(const T& value, A alloc\) \{$",
+                            VENDORED_CLONE_FROM_REF_IN_BODY, "}", "clone_from_ref_in")
+    # try_clone_from_ref_in had no rule, so the 1feb432b re-vendoring brought
+    # back the transpiled UniqueRcUninit::try_new / clone_to_uninit body,
+    # which does not compile once instantiated.
+    text = _require_fn_body(text, r"^rusty::Result<Rc<T, A>, rusty::alloc::AllocError> Rc<T, A>::try_clone_from_ref_in\(const T& value, A alloc\) \{$",
+                            VENDORED_TRY_CLONE_FROM_REF_IN_BODY, "}", "try_clone_from_ref_in")
     # `rc->field` / `rc.get()` ergonomic shims (mako consumers), inside Rc.
     if "T* operator->() {" not in text:
-        anchor = "    ~Rc() noexcept(false) {\n"
-        if anchor in text:
-            text = text.replace(anchor, VENDORED_RC_DEREF_SHIMS + anchor, 1)
+        text = _require_replace(text, "    ~Rc() noexcept(false) {\n",
+                                VENDORED_RC_DEREF_SHIMS + "    ~Rc() noexcept(false) {\n",
+                                "Rc deref shims")
     # In-place `make` / `make_with` (non-movable payloads), beside `new_`.
     if "static Rc<T> make_with(" not in text:
         anchor = "    template<typename F>\n    static Rc<T> new_cyclic(F data_fn) {\n"
-        if anchor in text:
-            text = text.replace(anchor, VENDORED_RC_IN_PLACE_FACTORIES + anchor, 1)
+        text = _require_replace(text, anchor, VENDORED_RC_IN_PLACE_FACTORIES + anchor,
+                                "Rc::make / Rc::make_with")
+    # Weak's default constructor (== Weak::new()), beside new_.
+    if "    Weak() requires std::is_default_constructible_v<A>\n" not in text:
+        anchor = "    static constexpr Weak<T> new_() {\n"
+        text = _require_replace(text, anchor, VENDORED_WEAK_DEFAULT_CTOR + anchor,
+                                "Weak default constructor")
+    # Rc::into_raw_with_allocator: `Self::as_ptr(&this)` over the ManuallyDrop
+    # shadow; the emitter passes the ManuallyDrop itself (no deref coercion at
+    # a call argument; transpiler follow-up). UniqueRc::unwrap's
+    # `ptr::read(&**this)` derefs once where Rust derefs twice.
+    text = _require_replace(text,
+        "        auto ptr_shadow1 = Rc<T, A>::as_ptr(this_shadow1);\n",
+        "        auto ptr_shadow1 = Rc<T, A>::as_ptr(*this_shadow1);\n",
+        "Rc::into_raw_with_allocator: ManuallyDrop deref")
+    text = _require_replace(text,
+        "        T val = rusty::ptr::read(rusty::addr_of_temp(rusty::detail::deref_if_pointer_like(this_shadow1)));\n",
+        "        T val = rusty::ptr::read(const_cast<std::add_pointer_t<T>>(UniqueRc<T, A>::as_ptr(*this_shadow1)));\n",
+        "UniqueRc::unwrap: ManuallyDrop deref")
     # try_allocate_for_layout: the counters are Cell<usize>; the emitter
     # typed `Cell::new(1)` from the literal.
     text = text.replace("std::conditional_t<true, Cell<int32_t>, T>::new_(1)",
@@ -1134,10 +1182,10 @@ def patch_vendored_hand_ports(cpp_out: Path) -> int:
     # data_offset<T>: the value's offset inside RcInner<T> is `offsetof`; the
     # transpiled `data_offset_alignment(Alignment::of_val_raw(ptr))` route
     # computed a wrong offset (into_raw/from_raw round trip segfaulted).
-    text, _ = _replace_fn_body(text, r"^size_t data_offset\(std::add_pointer_t<std::add_const_t<T>> ptr\) \{$",
-                               "    // Port: T is always sized here — the value's offset inside RcInner<T>.\n"
-                               "    (void)ptr;\n"
-                               "    return offsetof(RcInner<T>, value);\n", "}")
+    text = _require_fn_body(text, r"^size_t data_offset\(std::add_pointer_t<std::add_const_t<T>> ptr\) \{$",
+                            "    // Port: T is always sized here — the value's offset inside RcInner<T>.\n"
+                            "    (void)ptr;\n"
+                            "    return offsetof(RcInner<T>, value);\n", "}", "data_offset")
     # UniqueRcUninit::data_ptr: `ptr.byte_add(offset)` on a raw pointer.
     text = text.replace(
         "rusty::detail::ptr_cast<std::add_pointer_t<T>>(rusty::as_ptr(this->ptr)->byte_add(std::move(offset)))",
@@ -1146,6 +1194,151 @@ def patch_vendored_hand_ports(cpp_out: Path) -> int:
         return 0
     path.write_text(text)
     return 1
+
+
+def _fn_body(text: str, signature: str) -> str | None:
+    """The balanced-brace body of the first function whose signature line
+    contains `signature` (which ends with its opening `{`), or None."""
+    i = text.find(signature)
+    if i == -1:
+        return None
+    k = i + len(signature) - 1
+    depth = 0
+    for j in range(k, len(text)):
+        if text[j] == "{":
+            depth += 1
+        elif text[j] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[k:j + 1]
+    return None
+
+
+# The paths that free an RcInner block, and what each must still contain after
+# transpiling + patching. They mirror rc.rs's `impl Drop for Weak / UniqueRc /
+# UniqueRcUninit` and `Rc::drop_slow`. A rule (or a transpiler change) that
+# strips one of these fails the regeneration here instead of leaking at run
+# time: ee176106's hand-written ~Weak deallocation was lost exactly that way.
+# A default-constructed allocator (`A{}`) standing in for the one the Rc holds.
+DEFAULT_ALLOCATOR = r"(?<![\w:])A\{\}"
+# drop_slow's guard over the Rc's allocator, and the value drop it must outlive.
+DROP_SLOW_GUARD = "const DropSlowWeak _weak{*this};"
+DROP_SLOW_VALUE_DROP = "rusty::ptr::drop_in_place(&(*rusty::as_ptr(this->ptr)).value);"
+# Each entry: (name, signature line, substrings the body must contain,
+# regexes it must not match).
+DROP_PATH_REQUIREMENTS = [
+    ("Weak::drop", "    ~Weak() noexcept(false) {", [
+        "if (_rusty_forgotten) { return; }",   # a moved-from / forgotten Weak frees nothing
+        "this->inner()",                       # a dangling Weak::new() has no block,
+        ".is_some())) { return; }",            # and frees nothing
+        "dec_weak",
+        "== 0",                                # frees only when the weak count reaches 0
+        "rusty::deref_call(this->alloc, rusty::detail::__mdisp_deallocate{}",  # through its own allocator
+    ], [r"emplace\(return\)"]),
+    ("UniqueRc::drop", "    ~UniqueRc() noexcept(false) {", [
+        "if (_rusty_forgotten) { return; }",
+        "rusty::ptr::drop_in_place(&(*rusty::as_ptr(this->ptr)).value);",
+        "dec_weak",
+        "== 0",
+        "rusty::deref_call(this->alloc, rusty::detail::__mdisp_deallocate{}",
+    ], [r"drop_in_place\(this->ptr\.as_ptr\(\)\)"]),
+    ("UniqueRcUninit::drop", "    ~UniqueRcUninit() noexcept(false) {", [
+        "if (_rusty_forgotten) { return; }",
+        "__mdisp_deallocate",
+    ], []),
+    ("Rc::drop", "    ~Rc() noexcept(false) {", [
+        "if (_rusty_forgotten) { return; }",
+        "dec_strong",
+        "== 0",
+        "this->drop_slow();",                  # the last strong reference drops the value and the implicit weak
+    ], []),
+    ("Rc::drop_slow", "    void drop_slow() {", [
+        # rc.rs's `Weak { ptr: self.ptr, alloc: &self.alloc }`: a guard that
+        # borrows the Rc's allocator, drops the implicit weak reference and
+        # frees the block at weak == 0, also when T's destructor unwinds.
+        "rc.inner().dec_weak();",
+        "if (rc.inner().weak.get() == 0) {",
+        "rusty::deref_call(rc.alloc, rusty::detail::__mdisp_deallocate{}",
+        DROP_SLOW_GUARD,
+        DROP_SLOW_VALUE_DROP,                  # and _check_drop_slow_order: guard first, still in scope
+    ], [DEFAULT_ALLOCATOR, r"rusty::clone\(this->alloc\)"]),
+    ("Rc::make_mut", "T& Rc<T, A>::make_mut(Rc<T, A>& this_) {", [
+        "rusty::clone(this_.alloc)",           # both arms allocate from the Rc's own allocator
+        "std::move(old->value)",               # weakly shared: the value moves, it is not copied
+        "rusty::ptr::drop_in_place(&old->value);",
+        # The old block keeps only its Weaks: strong goes to 0 (they no longer
+        # upgrade) and the implicit weak goes, so the last Weak frees it.
+        "this_.inner().dec_strong();",
+        "this_.inner().dec_weak();",
+        "std::destroy_at(std::addressof(this_.alloc));",
+    ], [DEFAULT_ALLOCATOR]),
+    ("Rc::try_unwrap", "    static rusty::Result<T, Rc<T, A>> try_unwrap(Rc<T, A> this_) {", [
+        "rc_.inner().dec_strong();",           # the value left: strong 1 -> 0 before the implicit weak goes
+        "Weak<T, A>(std::move(rc_.ptr), std::move(alloc))",
+    ], []),
+    ("Rc::try_new_in", "    static rusty::Result<Rc<T, A>, rusty::alloc::AllocError> try_new_in(T value, A alloc) {", [
+        "alloc.allocate(layout)",
+        "std::move(alloc)",
+    ], [DEFAULT_ALLOCATOR, r"\(void\)alloc"]),
+]
+
+
+def _check_drop_slow_order(body: str) -> list[str]:
+    """drop_slow's order is the point: the value is dropped, then the block is
+    freed. The guard that frees it must be declared BEFORE the value drop (so
+    it also runs when T's destructor unwinds) and its scope must still be open
+    there (a guard in a `{ }` of its own frees the block before the value is
+    dropped: a use-after-free). Nothing outside the guard may free the block
+    before the value drop."""
+    problems = []
+    g = body.find(DROP_SLOW_GUARD)
+    d = body.find(DROP_SLOW_VALUE_DROP)
+    if g == -1 or d == -1:
+        return problems  # the substring requirements report these
+    if g > d:
+        problems.append("Rc::drop_slow: the guard is declared after the value drop "
+                        "(T's destructor unwinding would leak the block)")
+        return problems
+    depth = 0
+    for ch in body[g:d]:
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth < 0:
+                problems.append("Rc::drop_slow: the guard's scope closes before the value "
+                                "drop (the block is freed first)")
+                break
+    s = body.find("struct DropSlowWeak {")
+    e = body.find("\n        };\n", s) if s != -1 else -1
+    outside = body[:s] + body[e:] if s != -1 and e != -1 else body
+    cut = outside.find(DROP_SLOW_VALUE_DROP)
+    if "__mdisp_deallocate" in outside[:cut]:
+        problems.append("Rc::drop_slow: a deallocation outside the guard precedes the value drop")
+    return problems
+
+
+def check_drop_paths(cpp_out: Path) -> list[str]:
+    path = cpp_out / RC_FILE
+    if not path.exists():
+        return [f"{path} does not exist"]
+    text = path.read_text()
+    problems = []
+    for name, signature, required, forbidden in DROP_PATH_REQUIREMENTS:
+        body = _fn_body(text, signature)
+        if body is None:
+            problems.append(f"{name}: `{signature.strip()}` not found")
+            continue
+        for needle in required:
+            if needle not in body:
+                problems.append(f"{name}: missing `{needle}`")
+        for pattern in forbidden:
+            m = re.search(pattern, body)
+            if m:
+                problems.append(f"{name}: contains `{m.group(0)}`")
+        if name == "Rc::drop_slow":
+            problems.extend(_check_drop_slow_order(body))
+    return problems
 
 
 def patch_rc_inner_ptr_module_linkage(cpp_out: Path) -> int:
@@ -1178,13 +1371,27 @@ def patch_rc_inner_ptr_module_linkage(cpp_out: Path) -> int:
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
+    # `--check-drop-paths <dir>` only runs check_drop_paths over an already
+    # patched port (the vendored transpiled/rc_port/), read-only. The
+    # transpiler's cargo suite runs it (transpiler/tests/vendored_port_drop_paths.rs),
+    # so a hand edit or a regeneration that loses a block-freeing path fails
+    # `cargo test`, not only a manual regen_diff.sh run.
+    check_only = len(sys.argv) == 3 and sys.argv[1] == "--check-drop-paths"
+    if not check_only and len(sys.argv) != 2:
         print(__doc__)
         return 1
-    cpp_out = Path(sys.argv[1])
+    cpp_out = Path(sys.argv[-1])
     if not cpp_out.exists():
         print(f"error: {cpp_out} does not exist")
         return 1
+    if check_only:
+        problems = check_drop_paths(cpp_out)
+        for p in problems:
+            print(f"error: drop path check: {p}", file=sys.stderr)
+        if problems:
+            return 3
+        print(f"rc_port drop paths checked: {len(DROP_PATH_REQUIREMENTS)}")
+        return 0
 
     patches = [
         ("namespace using prefix", patch_namespace_using_prefix),
@@ -1198,29 +1405,38 @@ def main() -> int:
         ("is_dangling ptr.addr()", patch_is_dangling_addr),
         ("assume_init return-type → auto", patch_stub_assume_init),
         ("Layout::size() field-access", patch_layout_field_access),
-        ("Weak destructor if-let-return", patch_weak_destructor),
         ("UniqueRc destructor deref_mut", patch_uniquerc_destructor),
         ("data_offset<T> Alignment::of_val_raw", patch_data_offset_stub),
         ("RcInner inc_/dec_/strong/weak methods", patch_rcinner_methods),
-        ("drop_slow + clone alloc-ctor", patch_drop_slow_weak_ctor),
+        ("drop_slow: a guard over the Rc's own allocator drops the implicit weak", patch_drop_slow_weak_ctor),
         ("NonNull<auto>::as_ptr", patch_nonnull_auto_static_calls),
         ("append user-facing rusty::rc aliases", patch_append_user_facing_aliases),
         ("string::String → rusty::String", patch_string_module_qualified_string),
         ("from_raw: ptr.byte_sub → address arithmetic", patch_from_raw_byte_sub),
         ("Cow forward-declaration stub", patch_cow_stub),
         ("RcInnerPtr: module linkage (consumers reference its vtable)", patch_rc_inner_ptr_module_linkage),
-        ("vendored hand-ports: from_box_in / UniqueRc::new_in / make_mut / clone_from_ref_in / deref shims / in-place make / counters / data_ptr",
+        ("vendored hand-ports: from_box_in / UniqueRc::new_in / try_new_in / try_unwrap / make_mut / clone_from_ref_in / try_clone_from_ref_in / deref shims / in-place make / Weak() / ManuallyDrop derefs / counters / data_offset / data_ptr",
             patch_vendored_hand_ports),
     ]
 
     total = 0
     for name, fn in patches:
-        n = fn(cpp_out)
+        try:
+            n = fn(cpp_out)
+        except PatchAnchorMissing as e:
+            print(f"error: rule '{name}' did not apply: {e}", file=sys.stderr)
+            return 2
         if n:
             print(f"  applied: {name}")
         total += n
 
     print(f"rc_port patches applied: {total}")
+    problems = check_drop_paths(cpp_out)
+    if problems:
+        for p in problems:
+            print(f"error: drop path check: {p}", file=sys.stderr)
+        return 3
+    print(f"rc_port drop paths checked: {len(DROP_PATH_REQUIREMENTS)}")
     return 0
 
 

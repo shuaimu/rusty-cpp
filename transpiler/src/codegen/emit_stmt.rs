@@ -5030,7 +5030,7 @@ impl CodeGen {
                         {
                             if self
                                 .emit_single_if_let_as_statement_block(
-                                    &cpp_name, &decl_type, if_expr,
+                                    &cpp_name, &decl_type, is_mut, if_expr,
                                 )
                                 .is_some()
                             {
@@ -6638,7 +6638,183 @@ impl CodeGen {
 
     /// Lower `let x = if let Some(y) = expr { ...?...; val } else { default };`
     /// as a statement block with pre-declared result variable.
+    ///
+    /// `let x = if let P(v) = e { v } else { return .. };`, the idiom that
+    /// predates let-else (rc.rs's and sync.rs's `Weak::drop`), is lowered by
+    /// try_emit_if_let_diverging_else_binding, whose output compiles only when
+    /// `e` is a temporary (a `static_assert` rejects a place). Any other if-let
+    /// whose else is a `return` tail keeps the storage lowering below, which
+    /// splices the `return` in as a value (`std::optional<decltype((return))>`,
+    /// `.emplace(return)`) and so does not compile; it is marked as a hand slot.
     pub(super) fn emit_single_if_let_as_statement_block(
+        &mut self,
+        cpp_name: &str,
+        decl_type: &str,
+        binding_is_mut: bool,
+        if_expr: &syn::ExprIf,
+    ) -> Option<()> {
+        let Some(diverging_return) = self.if_let_else_return_tail(if_expr) else {
+            return self.emit_single_if_let_value_as_statement_block(cpp_name, decl_type, if_expr);
+        };
+        if self.try_emit_if_let_diverging_else_binding(
+            cpp_name,
+            decl_type,
+            binding_is_mut,
+            if_expr,
+            diverging_return,
+        ) {
+            return Some(());
+        }
+        let mark = self.output.len();
+        self.writeln(
+            "// TODO transpiler: `let x = if let P(v) = e { v } else { return .. };` is lowered only \
+             for an immutable `x` and a then branch that is exactly the binding `v`",
+        );
+        let lowered = self.emit_single_if_let_value_as_statement_block(cpp_name, decl_type, if_expr);
+        if lowered.is_none() {
+            self.output.truncate(mark);
+        }
+        lowered
+    }
+
+    /// The `return` that is the whole else branch of `if let .. { .. } else
+    /// { return .. }` (a tail, parenthesized or not), or None. A `return ..;`
+    /// with a semicolon is a statement, not a tail; `break` / `continue` are
+    /// not early returns and never reach the statement-block lowering.
+    fn if_let_else_return_tail<'a>(&self, if_expr: &'a syn::ExprIf) -> Option<&'a syn::Expr> {
+        let (_, else_branch) = if_expr.else_branch.as_ref()?;
+        let tail = match else_branch.as_ref() {
+            syn::Expr::Block(b) => self.extract_single_expr_from_block(&b.block)?,
+            other => other,
+        };
+        let tail = self.peel_paren_group_expr(tail);
+        matches!(tail, syn::Expr::Return(_)).then_some(tail)
+    }
+
+    /// `let x = if let P(v) = e { v } else { return .. };` as let-else, for a
+    /// temporary `e` only:
+    ///
+    /// ```cpp
+    /// auto&& _iflet_scrutineeN = e;
+    /// static_assert(!std::is_lvalue_reference_v<decltype(_iflet_scrutineeN)>, "..");
+    /// if (!(_iflet_scrutineeN.is_some())) { return ..; }
+    /// decltype(auto) x = _iflet_scrutineeN.unwrap();
+    /// ```
+    ///
+    /// The lowering is right only when `e` is a temporary (a prvalue, such as
+    /// a call that returns an `Option` by value, or an xvalue). `unwrap()` on
+    /// the named temporary then moves a by-value payload out of an object
+    /// nothing else can see, as Rust moves it out of the temporary, and
+    /// `decltype(auto)` keeps a reference payload (`Option<&T>`) a reference,
+    /// so no Clone or Drop runs that Rust does not run. (Typed from a
+    /// `std::optional` storage, `x` was a copy of a copy of a `&T` payload:
+    /// two Clone and two Drop calls per evaluation that Rust never makes.)
+    ///
+    /// Over a place, the non-const `unwrap()` moves the payload out and
+    /// empties the place, where Rust binds a reference into it (an
+    /// `&mut Option<T>` parameter, or a method returning one, by the default
+    /// binding mode) or copies the payload and leaves the place as it was (a
+    /// field holding an `Option` of a Copy type that is not trivially
+    /// copyable in C++). A by-value parameter or local is moved whole in Rust
+    /// and could be lowered this way, but the C++ type does not tell it from
+    /// those places. The transpiler cannot type a call's result, so instead of
+    /// declining on the syntax it emits the `static_assert`, which rejects
+    /// every lvalue scrutinee, const or not, when the C++ is compiled; in a
+    /// template, when the function is instantiated. `decltype` of the
+    /// unparenthesized name is the declared type: `T&&` for a temporary, `T&`
+    /// for an lvalue.
+    ///
+    /// Only this shape is accepted. A then branch that computes a value (`{ v +
+    /// 1 }`) needs storage for the result and its type; a mutable `x` over a
+    /// reference payload would assign through the reference. Those, a typed
+    /// `let x: T`, a `ref` binding and an `.as_mut()` scrutinee return false
+    /// and keep the non-compiling form.
+    fn try_emit_if_let_diverging_else_binding(
+        &mut self,
+        cpp_name: &str,
+        decl_type: &str,
+        binding_is_mut: bool,
+        if_expr: &syn::ExprIf,
+        diverging_return: &syn::Expr,
+    ) -> bool {
+        if binding_is_mut {
+            return false;
+        }
+        let syn::Expr::Let(let_expr) = if_expr.cond.as_ref() else {
+            return false;
+        };
+        // `Some(v)` / `Ok(v)` / `Err(v)`: one by-value identifier binding.
+        let syn::Pat::TupleStruct(ts) = let_expr.pat.as_ref() else {
+            return false;
+        };
+        if ts.qself.is_some()
+            || ts.elems.len() != 1
+            || !ts.path.segments.last().is_some_and(|seg| {
+                matches!(seg.ident.to_string().as_str(), "Some" | "Ok" | "Err")
+            })
+        {
+            return false;
+        }
+        let Some(syn::Pat::Ident(binding)) = ts.elems.first() else {
+            return false;
+        };
+        if binding.by_ref.is_some() || binding.subpat.is_some() || binding.ident == "_" {
+            return false;
+        }
+        // The then branch is exactly the binding.
+        let [syn::Stmt::Expr(tail, None)] = if_expr.then_branch.stmts.as_slice() else {
+            return false;
+        };
+        let syn::Expr::Path(tail_path) = self.peel_paren_group_expr(tail) else {
+            return false;
+        };
+        if tail_path.qself.is_some() || !tail_path.path.is_ident(&binding.ident) {
+            return false;
+        }
+        // An untyped `let x` only (`auto` / `const auto`): `decltype(auto)`
+        // takes the payload's type and category.
+        if decl_type.strip_prefix("const ").unwrap_or(decl_type) != "auto" {
+            return false;
+        }
+        // An `.as_mut()` scrutinee's `&mut T` payload binds through a
+        // pointer-like peel elsewhere (emit_if_let_statement_scope_bindings).
+        if matches!(self.peel_paren_group_expr(&let_expr.expr),
+                    syn::Expr::MethodCall(mc) if mc.method == "as_mut")
+        {
+            return false;
+        }
+        let scrutinee_var = format!("_iflet_scrutinee{}", self.iflet_result_counter);
+        let (cond_expr, unwrap_method) =
+            self.if_let_statement_condition_parts(let_expr, &scrutinee_var);
+        if unwrap_method == IF_LET_OPTION_TAKE_VALUE_HELPER_MARKER {
+            return false;
+        }
+        let scrutinee = self.emit_expr_to_string(&let_expr.expr);
+        let return_stmt = self.emit_expr_to_string(diverging_return);
+        // Fails the C++ compile for an lvalue scrutinee; see the doc comment.
+        const PLACE_SCRUTINEE_MESSAGE: &str =
+            "rusty-cpp: `let x = if let P(v) = e { v } else { return .. };` is lowered only \
+             when e is a temporary: over a place, unwrap() would move the payload out of it, \
+             where Rust borrows or copies it";
+        self.iflet_result_counter += 1;
+        self.writeln(&format!("auto&& {} = {};", scrutinee_var, scrutinee));
+        self.writeln(&format!(
+            "static_assert(!std::is_lvalue_reference_v<decltype({})>, \"{}\");",
+            scrutinee_var, PLACE_SCRUTINEE_MESSAGE
+        ));
+        self.writeln(&format!("if (!({})) {{ {}; }}", cond_expr, return_stmt));
+        self.writeln(&format!(
+            "decltype(auto) {} = {};",
+            cpp_name,
+            self.emit_if_let_unwrap_expr(&scrutinee_var, unwrap_method)
+        ));
+        true
+    }
+
+    /// emit_single_if_let_as_statement_block's general lowering: the result is
+    /// declared before the if-let (or held in `std::optional` storage when the
+    /// else branch must stay lazy) and assigned in each branch.
+    fn emit_single_if_let_value_as_statement_block(
         &mut self,
         cpp_name: &str,
         decl_type: &str,

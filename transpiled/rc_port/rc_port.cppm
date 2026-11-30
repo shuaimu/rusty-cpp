@@ -3665,7 +3665,24 @@ struct Rc {
         }
     }
     void drop_slow() {
-        const auto _weak = Weak<T, A>(this->ptr, A{});
+        // Port: rc.rs builds `let _weak = Weak { ptr: self.ptr, alloc:
+        // &self.alloc };`, a `Weak<T, &A>` that BORROWS the Rc's allocator and,
+        // going out of scope (also while T's destructor unwinds), drops the
+        // implicit weak reference and frees the block when it was the last.
+        // The port's `Weak<T, A>` owns its allocator, so a temporary one needs
+        // either a clone (A: Clone, which `Drop for Rc` does not require) or a
+        // default-constructed allocator (the wrong one). This guard is that
+        // borrowed Weak's drop, through the Rc's own allocator.
+        struct DropSlowWeak {
+            Rc& rc;
+            ~DropSlowWeak() noexcept(false) {
+                rc.inner().dec_weak();
+                if (rc.inner().weak.get() == 0) {
+                    rusty::deref_call(rc.alloc, rusty::detail::__mdisp_deallocate{}, rusty::ptr::cast(rc.ptr), Layout::for_value(*rusty::as_ptr(rc.ptr)));
+                }
+            }
+        };
+        const DropSlowWeak _weak{*this};
         // @unsafe
         {
             rusty::ptr::drop_in_place(&(*rusty::as_ptr(this->ptr)).value);
@@ -3797,14 +3814,21 @@ return Rc<T, A>::from_inner_in(std::move(init_ptr), std::move(alloc_shadow2)); }
         return std::move(strong);
     }
     static rusty::Result<Rc<T, A>, rusty::alloc::AllocError> try_new_in(T value, A alloc) {
-        // Port: allocate via the healthy Box path (Global-only; the
-        // Box raw-parts machinery the original used is not in the
-        // port Box).
-        (void)alloc;
+        // Port: rc.rs does `Box::into_unique(Box::try_new_in(RcInner { .. },
+        // alloc)?)`; the port Box has no into_unique, so the RcInner is
+        // allocated through `alloc` directly, as Box::try_new_in would, and
+        // the Rc keeps `alloc`: the last Weak frees the block through it.
+        // (The port used to allocate through Global and keep a
+        // default-constructed allocator, so a custom allocator's block was
+        // freed through a default instance.)
+        constexpr auto layout = rusty::alloc::Layout::for_value<RcInner<T>>();
+        auto mem = alloc.allocate(layout);
+        if (mem.is_err()) {
+            return rusty::Result<Rc<T, A>, rusty::alloc::AllocError>::Err(rusty::alloc::AllocError{});
+        }
+        auto* inner = ::new (static_cast<void*>(std::move(mem).unwrap().as_ptr())) RcInner<T>{.strong = rusty::Cell<size_t>::new_(static_cast<size_t>(1)), .weak = rusty::Cell<size_t>::new_(static_cast<size_t>(1)), .value = std::move(value)};
         return rusty::Result<Rc<T, A>, rusty::alloc::AllocError>::Ok(
-            Rc<T, A>::from_inner_in(
-                rusty::from_into<rusty::ptr::NonNull<RcInner<T>>>((rusty::Box<RcInner<T>>::new_(RcInner<T>{.strong = rusty::Cell<size_t>::new_(static_cast<size_t>(1)), .weak = rusty::Cell<size_t>::new_(static_cast<size_t>(1)), .value = std::move(value)})).leak()),
-                A{}));
+            Rc<T, A>::from_inner_in(rusty::ptr::NonNull<RcInner<T>>::new_unchecked(inner), std::move(alloc)));
     }
     static rusty::Result<Rc<rusty::MaybeUninit<T>, A>, rusty::alloc::AllocError> try_new_uninit_in(A alloc) {
         // @unsafe
@@ -3825,7 +3849,7 @@ return Rc<T, A>::from_inner_in(std::move(init_ptr), std::move(alloc_shadow2)); }
         }
     }
     static rusty::Result<T, Rc<T, A>> try_unwrap(Rc<T, A> this_) {
-        if (Rc<T, rusty::alloc::Global>::strong_count(this_) == static_cast<size_t>(1)) {
+        if (Rc<T, A>::strong_count(this_) == static_cast<size_t>(1)) {
             auto this_shadow1 = rusty::mem::manually_drop_new(std::move(this_));
             Rc<T, A>& rc_ = *this_shadow1;
             T val = rusty::ptr::read(const_cast<std::add_pointer_t<T>>(Rc<T, A>::as_ptr(rc_)));
@@ -3920,7 +3944,7 @@ return reinterpret_cast<std::add_pointer_t<RcInner<std::span<const rusty::MaybeU
     }
     static std::tuple<std::add_pointer_t<std::add_const_t<T>>, A> into_raw_with_allocator(Rc<T, A> this_) {
         auto this_shadow1 = rusty::mem::ManuallyDrop<Rc<T, A>>::new_(std::move(this_));
-        auto ptr_shadow1 = Rc<T, A>::as_ptr(this_shadow1);
+        auto ptr_shadow1 = Rc<T, A>::as_ptr(*this_shadow1);
         auto alloc = rusty::ptr::read(&rusty::detail::deref_if_pointer((*this_shadow1)).alloc);
         return std::make_tuple(ptr_shadow1, std::move(alloc));
     }
@@ -3942,7 +3966,7 @@ return reinterpret_cast<std::add_pointer_t<RcInner<std::span<const rusty::MaybeU
     static Weak<T, A> downgrade(const Rc<T, A>& this_) {
         ([](auto&& __self) -> decltype(auto) { if constexpr (requires { rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).inc_weak(); }) { return rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).inc_weak(); } else if constexpr (requires { rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).inc_weak(); }) { return rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).inc_weak(); } else if constexpr (requires { RcInnerPtr_::inc_weak(std::forward<decltype(__self)>(__self)); }) { return RcInnerPtr_::inc_weak(std::forward<decltype(__self)>(__self)); } else { return RcInnerPtr_::inc_weak(rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self))); } })(this_.inner());
         if (!(!::rusty::port::rc::is_dangling<std::remove_pointer_t<std::remove_cvref_t<decltype((const_cast<std::add_pointer_t<std::add_const_t<T>>>(reinterpret_cast<std::add_pointer_t<std::add_const_t<std::add_const_t<T>>>>(rusty::as_ptr(this_.ptr)))))>>>(const_cast<std::add_pointer_t<std::add_const_t<T>>>(reinterpret_cast<std::add_pointer_t<std::add_const_t<std::add_const_t<T>>>>(rusty::as_ptr(this_.ptr)))))) { rusty::panic::do_panic("assertion failed: ! is_dangling (this . ptr . as_ptr ())"); }
-        return Weak<T, A>(this_.ptr, A{});
+        return Weak<T, A>(this_.ptr, rusty::clone(this_.alloc));
     }
     static size_t weak_count(const Rc<T, A>& this_) {
         return ([](auto&& __self) -> decltype(auto) { if constexpr (requires { rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).weak.get(); }) { return rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).weak.get(); } else if constexpr (requires { rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).weak.get(); }) { return rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).weak.get(); } else if constexpr (requires { RcInnerPtr_::weak(std::forward<decltype(__self)>(__self)); }) { return RcInnerPtr_::weak(std::forward<decltype(__self)>(__self)); } else { return RcInnerPtr_::weak(rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self))); } })(this_.inner()) - static_cast<size_t>(1);
@@ -4032,9 +4056,10 @@ return reinterpret_cast<std::add_pointer_t<RcInner<std::span<const rusty::MaybeU
     static Rc<T, A> from_box_in(rusty::Box<T, A> src) {
         // Port: move the boxed value into a fresh Rc allocation (the
         // Rust byte-relocation dance needs Box raw-parts APIs the port
-        // Box does not expose). Global-allocator paths only.
+        // Box does not expose). The Rc is allocated from a clone of the
+        // Box's allocator, as rc.rs allocates it from the Box's own.
         T value = std::move(rusty::detail::deref_if_pointer_like(src));
-        return Rc<T, A>::new_in(std::move(value), A{});
+        return Rc<T, A>::new_in(std::move(value), rusty::clone(src.allocator()));
     }
     static std::add_pointer_t<RcInner<std::span<const T>>> allocate_for_slice(size_t len) {
         // @unsafe
@@ -4161,7 +4186,7 @@ return reinterpret_cast<std::add_pointer_t<RcInner<std::span<const rusty::MaybeU
         // @unsafe
         {
             ([](auto&& __self) -> decltype(auto) { if constexpr (requires { rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).inc_strong(); }) { return rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).inc_strong(); } else if constexpr (requires { rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).inc_strong(); }) { return rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).inc_strong(); } else if constexpr (requires { RcInnerPtr_::inc_strong(std::forward<decltype(__self)>(__self)); }) { return RcInnerPtr_::inc_strong(std::forward<decltype(__self)>(__self)); } else { return RcInnerPtr_::inc_strong(rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self))); } })(this->inner());
-            return Rc<T, A>::from_inner_in(this->ptr, A{});
+            return Rc<T, A>::from_inner_in(this->ptr, rusty::clone(this->alloc));
         }
     }
     static Rc<T, A> default_() {
@@ -4336,6 +4361,12 @@ struct Weak {
     void rusty_mark_forgotten() const noexcept { _rusty_forgotten = true; rusty::detail::mark_forgotten_if_supported(this->ptr); rusty::detail::mark_forgotten_if_supported(this->alloc); }
 
 
+    // Port (hand-written-Weak compatibility, b00442e5; lost by the 1feb432b
+    // re-vendoring): a default-constructed Weak is `Weak::new()`, the
+    // dangling sentinel that never upgrades and frees nothing (rc.rs:
+    // `impl<T> Default for Weak<T>`). C++ consumers declare `Weak<T> w{};`.
+    Weak() requires std::is_default_constructible_v<A>
+        : Weak(rusty::ptr::NonNull<RcInner<T>>::without_provenance(rusty::num::NonZero<size_t>(std::numeric_limits<size_t>::max())), A{}) {}
     static constexpr Weak<T> new_() {
         return Weak<T>(rusty::ptr::NonNull<RcInner<T>>::without_provenance(rusty::num::NonZero<size_t>(std::numeric_limits<size_t>::max())), rusty::alloc::Global{});
     }
@@ -4390,7 +4421,7 @@ return reinterpret_cast<std::add_pointer_t<RcInner<T>>>(reinterpret_cast<std::ui
             // @unsafe
             {
                 ([](auto&& __self) -> decltype(auto) { if constexpr (requires { rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).inc_strong(); }) { return rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).inc_strong(); } else if constexpr (requires { rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).inc_strong(); }) { return rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).inc_strong(); } else if constexpr (requires { RcInnerPtr_::inc_strong(std::forward<decltype(__self)>(__self)); }) { return RcInnerPtr_::inc_strong(std::forward<decltype(__self)>(__self)); } else { return RcInnerPtr_::inc_strong(rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self))); } })(inner);
-                return rusty::Option<Rc<T, A>>(Rc<T, A>::from_inner_in(this->ptr, A{}));
+                return rusty::Option<Rc<T, A>>(Rc<T, A>::from_inner_in(this->ptr, rusty::clone(this->alloc)));
             }
         }
     }
@@ -4427,17 +4458,24 @@ return WeakInner((*ptr_shadow1).weak, (*ptr_shadow1).strong); }());
     }
     ~Weak() noexcept(false) {
         if (_rusty_forgotten) { return; }
-        auto&& _scrutinee = this->inner();
-        if (!_scrutinee.is_some()) { return; }
-        auto&& inner = _scrutinee.unwrap();
-        inner.dec_weak();
+        auto&& _iflet_scrutinee0 = this->inner();
+        static_assert(!std::is_lvalue_reference_v<decltype(_iflet_scrutinee0)>, "rusty-cpp: `let x = if let P(v) = e { v } else { return .. };` is lowered only when e is a temporary: over a place, unwrap() would move the payload out of it, where Rust borrows or copies it");
+        if (!(_iflet_scrutinee0.is_some())) { return; }
+        decltype(auto) inner = _iflet_scrutinee0.unwrap();
+        ([](auto&& __self) -> decltype(auto) { if constexpr (requires { rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).dec_weak(); }) { return rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).dec_weak(); } else if constexpr (requires { rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).dec_weak(); }) { return rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).dec_weak(); } else if constexpr (requires { RcInnerPtr_::dec_weak(std::forward<decltype(__self)>(__self)); }) { return RcInnerPtr_::dec_weak(std::forward<decltype(__self)>(__self)); } else { return RcInnerPtr_::dec_weak(rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self))); } })(inner);
+        if (([](auto&& __self) -> decltype(auto) { if constexpr (requires { rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).weak.get(); }) { return rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).weak.get(); } else if constexpr (requires { rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).weak.get(); }) { return rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).weak.get(); } else if constexpr (requires { RcInnerPtr_::weak(std::forward<decltype(__self)>(__self)); }) { return RcInnerPtr_::weak(std::forward<decltype(__self)>(__self)); } else { return RcInnerPtr_::weak(rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self))); } })(inner) == 0) {
+            // @unsafe
+            {
+                rusty::deref_call(this->alloc, rusty::detail::__mdisp_deallocate{}, rusty::ptr::cast(this->ptr), Layout::for_value(*rusty::as_ptr(this->ptr)));
+            }
+        }
     }
     Weak<T, A> clone() const {
         if (auto&& _iflet_scrutinee = this->inner(); _iflet_scrutinee.is_some()) {
             decltype(auto) inner = _iflet_scrutinee.unwrap();
             ([](auto&& __self) -> decltype(auto) { if constexpr (requires { rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).inc_weak(); }) { return rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).inc_weak(); } else if constexpr (requires { rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).inc_weak(); }) { return rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).inc_weak(); } else if constexpr (requires { RcInnerPtr_::inc_weak(std::forward<decltype(__self)>(__self)); }) { return RcInnerPtr_::inc_weak(std::forward<decltype(__self)>(__self)); } else { return RcInnerPtr_::inc_weak(rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self))); } })(inner);
         }
-        return Weak<T, A>(this->ptr, A{});
+        return Weak<T, A>(this->ptr, rusty::clone(this->alloc));
     }
     rusty::fmt::Result fmt(rusty::fmt::Formatter& f) const {
         return rusty::write_fmt(f, std::string("(Weak)"));
@@ -4598,7 +4636,7 @@ struct UniqueRc {
     }
     static T unwrap(UniqueRc<T, A> this_) {
         auto this_shadow1 = rusty::mem::manually_drop_new(std::move(this_));
-        T val = rusty::ptr::read(rusty::addr_of_temp(rusty::detail::deref_if_pointer_like(this_shadow1)));
+        T val = rusty::ptr::read(const_cast<std::add_pointer_t<T>>(UniqueRc<T, A>::as_ptr(*this_shadow1)));
         const auto _weak = Weak<T, A>(std::move(rusty::detail::deref_if_pointer((*this_shadow1)).ptr), rusty::alloc::Global{});
         return std::move(val);
     }
@@ -4658,7 +4696,7 @@ struct UniqueRc {
         {
             ([](auto&& __self) -> decltype(auto) { if constexpr (requires { rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).inc_weak(); }) { return rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).inc_weak(); } else if constexpr (requires { rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).inc_weak(); }) { return rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).inc_weak(); } else if constexpr (requires { RcInnerPtr_::inc_weak(std::forward<decltype(__self)>(__self)); }) { return RcInnerPtr_::inc_weak(std::forward<decltype(__self)>(__self)); } else { return RcInnerPtr_::inc_weak(rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self))); } })(this_.ptr.as_ref());
         }
-        return Weak<T, A>(this_.ptr, A{});
+        return Weak<T, A>(this_.ptr, rusty::clone(this_.alloc));
     }
     auto assume_init() {
         auto [ptr_shadow1, alloc] = rusty::detail::deref_if_pointer_like(std::remove_cvref_t<decltype((*this))>::into_inner_with_allocator(std::move((*this))));
@@ -4683,7 +4721,7 @@ struct UniqueRc {
         if (_rusty_forgotten) { return; }
         // @unsafe
         {
-            drop_in_place(this->ptr.as_ptr());
+            rusty::ptr::drop_in_place(&(*rusty::as_ptr(this->ptr)).value);
             ([](auto&& __self) -> decltype(auto) { if constexpr (requires { rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).dec_weak(); }) { return rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).dec_weak(); } else if constexpr (requires { rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).dec_weak(); }) { return rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).dec_weak(); } else if constexpr (requires { RcInnerPtr_::dec_weak(std::forward<decltype(__self)>(__self)); }) { return RcInnerPtr_::dec_weak(std::forward<decltype(__self)>(__self)); } else { return RcInnerPtr_::dec_weak(rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self))); } })(this->ptr.as_ref());
             if (([](auto&& __self) -> decltype(auto) { if constexpr (requires { rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).weak.get(); }) { return rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).weak.get(); } else if constexpr (requires { rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).weak.get(); }) { return rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self)).weak.get(); } else if constexpr (requires { RcInnerPtr_::weak(std::forward<decltype(__self)>(__self)); }) { return RcInnerPtr_::weak(std::forward<decltype(__self)>(__self)); } else { return RcInnerPtr_::weak(rusty::detail::deref_if_pointer_like(std::forward<decltype(__self)>(__self))); } })(this->ptr.as_ref()) == 0) {
                 rusty::deref_call(this->alloc, rusty::detail::__mdisp_deallocate{}, rusty::ptr::cast(this->ptr), Layout::for_value(*rusty::as_ptr(this->ptr)));
@@ -4825,31 +4863,42 @@ Rc<T, A> Rc<T, A>::clone_from_ref_in(const T& value, A alloc) {
 template<typename T, typename A>
     requires (rusty::alloc::Allocator<A>)
 rusty::Result<Rc<T, A>, rusty::alloc::AllocError> Rc<T, A>::try_clone_from_ref_in(const T& value, A alloc) {
-    using Error = typename Rc<T, A>::Error;
-    using Target = typename Rc<T, A>::Target;
-    UniqueRcUninit<T, A> in_progress = RUSTY_TRY_INTO((UniqueRcUninit<T, A>::try_new(value, std::move(alloc))), rusty::Result<Rc<T, A>, rusty::alloc::AllocError>);
-    auto initialized_clone = [&]() { rusty::deref_call(value, rusty::detail::__mdisp_clone_to_uninit{}, rusty::ptr::cast(in_progress.data_ptr()));
-return in_progress.into_rc(); }();
-    return rusty::Result<Rc<T, A>, rusty::alloc::AllocError>::Ok(std::move(initialized_clone));
+        // Port (ee176106's hand fix, lost by the 1feb432b re-vendoring):
+        // Clone::clone == copy-construct, as clone_from_ref_in; the
+        // UniqueRcUninit clone_to_uninit dance does not compile in the port.
+        return Rc<T, A>::try_new_in(T(value), std::move(alloc));
 }
 
 template<typename T, typename A>
     requires (rusty::alloc::Allocator<A>)
 T& Rc<T, A>::make_mut(Rc<T, A>& this_) {
-        auto size_of_val = sizeof(decltype(rusty::detail::deref_if_pointer_like(this_)));
-        if (Rc<T, rusty::alloc::Global>::strong_count(this_) != static_cast<size_t>(1)) {
-            this_ = Rc<std::remove_cvref_t<decltype((rusty::detail::deref_if_pointer_like(this_)))>, std::remove_cvref_t<decltype((A{}))>>::clone_from_ref_in(rusty::detail::deref_if_pointer_like(this_), A{});
-        } else if (Rc<T, rusty::alloc::Global>::weak_count(this_) != static_cast<size_t>(0)) {
-            // Port NOTE: Rust MOVES the value into a fresh allocation
-            // byte-wise; the port copy-constructs instead (the old
-            // value's destructor consequently never runs — same
-            // observable counts, extra copy). Raw-layout APIs the
-            // byte dance needs are not in the port.
-            Rc<T, A> fresh = Rc<T, A>::new_in(T(rusty::detail::deref_if_pointer_like(this_)), A{});
+        if (Rc<T, A>::strong_count(this_) != static_cast<size_t>(1)) {
+            // Shared: clone the value into a fresh allocation from a clone
+            // of the same allocator (rc.rs: clone_from_ref_in(&**this,
+            // this.alloc.clone())).
+            this_ = Rc<T, A>::clone_from_ref_in(rusty::detail::deref_if_pointer_like(this_), rusty::clone(this_.alloc));
+        } else if (Rc<T, A>::weak_count(this_) != static_cast<size_t>(0)) {
+            // Only Weaks share it: rc.rs moves the value's bytes into a fresh
+            // allocation and leaves the old block to the Weaks (strong 0, so
+            // they no longer upgrade; the last one frees it). The port has no
+            // byte relocation, so it move-constructs the value into the fresh
+            // block and then destroys the moved-from value in place: the value
+            // is destroyed exactly once and the old block holds no live
+            // object. (The port used to copy-construct here, and the old
+            // value's destructor never ran.)
+            RcInner<T>* old = rusty::as_ptr(this_.ptr);
+            Rc<T, A> fresh = Rc<T, A>::new_in(std::move(old->value), rusty::clone(this_.alloc));
             // @unsafe
             {
+                rusty::ptr::drop_in_place(&old->value);
                 this_.inner().dec_strong();
                 this_.inner().dec_weak();
+                // rc.rs's `ptr::write(this, ..)` overwrites the old Rc without
+                // dropping it, so the old Rc's allocator (already cloned into
+                // the fresh one) is never dropped: an allocator instance leak,
+                // invisible for Global. The port destroys it first, then
+                // writes the fresh Rc over the dead object.
+                std::destroy_at(std::addressof(this_.alloc));
                 rusty::ptr::write(&this_, std::move(fresh));
             }
         }

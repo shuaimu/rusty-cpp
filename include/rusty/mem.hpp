@@ -420,6 +420,28 @@ inline constexpr bool needs_drop() noexcept {
 
 } // namespace mem
 
+// Rust's `impl<T: Clone> Clone for ManuallyDrop<T>` (derived): a fresh
+// ManuallyDrop over a clone of the value, which is not dropped either.
+// rc.rs's / sync.rs's `increment_strong_count_in` bump the count this way
+// (`let _rc_clone: ManuallyDrop<_> = rc.clone();`, emitted as
+// `rusty::clone(rc)`). This is an overload of rusty::clone, not a `clone()`
+// member: a member would make ManuallyDrop<T> satisfy rusty::clone_like and
+// every `.clone()` detection, and Result's copy constructor and
+// push_collect_item, which move a ManuallyDrop today, would start cloning
+// it. rusty::clone of a ManuallyDrop did not compile before this overload
+// (the generic one static_asserts a copyable T), so no call that compiled
+// changes.
+template<typename T>
+    requires (requires (const T& v) { requires std::is_same_v<decltype(v.clone()), T>; }
+              || std::is_copy_constructible_v<T>)
+mem::ManuallyDrop<T> clone(const mem::ManuallyDrop<T>& value) {
+    if constexpr (requires (const T& v) { requires std::is_same_v<decltype(v.clone()), T>; }) {
+        return mem::ManuallyDrop<T>::new_((*value).clone());
+    } else {
+        return mem::ManuallyDrop<T>::new_(T(*value));
+    }
+}
+
 // Rust `Borrow::borrow`. A member borrow() wins (String's Borrow<str>
 // port); otherwise the blanket `impl<T> Borrow<T> for T` is an identity
 // borrow — forward the reference through (primitives can't spell it as a

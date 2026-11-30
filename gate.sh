@@ -60,7 +60,16 @@ if [[ $WITH_CACHE -eq 1 ]]; then
   step "modules cache (header / vendored-port changes)"
   if [[ -d .rusty-modules-cache/build ]]; then
     ( cd .rusty-modules-cache/build && ninja ) 2>&1 | tail -5
-    [[ ${PIPESTATUS[0]} -ne 0 ]] && { echo "!! ninja failed"; fail=1; }
+    if [[ ${PIPESTATUS[0]} -ne 0 ]]; then
+      echo "!! ninja failed"; fail=1
+    else
+      # The vendored Rc/Arc ports' block accounting (a counting allocator,
+      # counting aligned operator new/delete, and the ASan/LSan build of the
+      # same file). The cargo suite above checks their drop paths textually
+      # (transpiler/tests/vendored_port_drop_paths.rs); this runs them.
+      ctest --test-dir .rusty-modules-cache/build -R 'port_alloc_accounting' --no-tests=error --output-on-failure 2>&1 | tail -8
+      [[ ${PIPESTATUS[0]} -ne 0 ]] && { echo "!! port allocation accounting failed"; fail=1; }
+    fi
   else
     echo "no .rusty-modules-cache/build — skipped (run cmake first if you need it)"
   fi

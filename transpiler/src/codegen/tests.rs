@@ -25587,6 +25587,171 @@ fn test_leaf10519_single_if_result_temp_is_mutable_in_statement_lowering() {
 }
 
 #[test]
+fn if_let_value_with_a_diverging_else_branch_binds_the_payload_in_place() {
+    // rc.rs's `Weak::drop`: `let inner = if let Some(inner) = self.inner() {
+    // inner } else { return };`. Lowered as let-else: the payload is bound with
+    // `decltype(auto)`, so an `Option<&T>` payload stays a reference. Through a
+    // `std::optional<std::remove_cvref_t<..>>` storage it was copied twice (two
+    // Clone and two Drop calls Rust never makes, for a Clone + Drop T); before
+    // that the else branch was spliced in as a value (`emplace(return)`), which
+    // is not C++. Each scrutinee here is a call that returns by value; the
+    // static_assert after its binding rejects a place (next test).
+    let out = transpile_str(
+        r#"
+        struct Inner { weak: u32 }
+        struct Handle { inner: Option<Inner> }
+        impl Handle {
+            fn inner(&self) -> Option<&Inner> { self.inner.as_ref() }
+            fn drop_weak(&self, freed: &mut u32) {
+                let inner = if let Some(inner) = self.inner() { inner } else { return };
+                *freed += inner.weak;
+            }
+            fn weak_or(&self, fallback: u32) -> u32 {
+                let inner = if let Some(inner) = self.inner() { inner } else { (return fallback) };
+                inner.weak
+            }
+        }
+        fn parse(x: u32) -> Result<u32, u32> { if x > 0 { Ok(x) } else { Err(x) } }
+        fn ok_or_zero(x: u32) -> u32 {
+            let v = if let Ok(v) = parse(x) { v } else { return 0 };
+            v
+        }
+        "#,
+    );
+    for bad in ["emplace(return", "decltype((return", "std::optional<", "_iflet_value", "(return "] {
+        assert!(!out.contains(bad), "`{bad}` in the let-else lowering, got:\n{out}");
+    }
+    let guard = |n: usize| {
+        format!(
+            "static_assert(!std::is_lvalue_reference_v<decltype(_iflet_scrutinee{n})>, \
+             \"rusty-cpp: `let x = if let P(v) = e {{ v }} else {{ return .. }};` is lowered \
+             only when e is a temporary: over a place, unwrap() would move the payload out of \
+             it, where Rust borrows or copies it\");"
+        )
+    };
+    let drop_weak = format!(
+        "auto&& _iflet_scrutinee0 = this->inner();\n    {}\n    \
+         if (!(_iflet_scrutinee0.is_some())) {{ return; }}\n    \
+         decltype(auto) inner = _iflet_scrutinee0.unwrap();",
+        guard(0)
+    );
+    assert!(out.contains(&drop_weak), "bare return, got:\n{out}");
+    let weak_or = format!(
+        "auto&& _iflet_scrutinee1 = this->inner();\n    {}\n    \
+         if (!(_iflet_scrutinee1.is_some())) {{ return std::move(fallback); }}\n    \
+         decltype(auto) inner = _iflet_scrutinee1.unwrap();",
+        guard(1)
+    );
+    assert!(out.contains(&weak_or), "parenthesized return with a value, got:\n{out}");
+    let ok = format!(
+        "auto&& _iflet_scrutinee2 = ::parse(std::move(x));\n    {}\n    \
+         if (!(_iflet_scrutinee2.is_ok())) {{ return static_cast<uint32_t>(0); }}\n    \
+         decltype(auto) v = _iflet_scrutinee2.unwrap();",
+        guard(2)
+    );
+    assert!(out.contains(&ok), "Ok(v), got:\n{out}");
+    assert!(
+        !out.contains("TODO transpiler"),
+        "the lowered shapes leave no hand slot, got:\n{out}"
+    );
+}
+
+#[test]
+fn if_let_value_with_a_diverging_else_over_a_place_is_rejected_by_a_static_assert() {
+    // Over a place, the let-else lowering's non-const `unwrap()` would move
+    // the payload out and empty the place, where Rust binds a reference (an
+    // `&mut Option<T>` parameter, a method returning one) or copies a Copy
+    // payload (a field). The transpiler does not type the scrutinee, a call
+    // included, so it emits the same text and the static_assert fails the C++
+    // compile (tests/if_let_diverging_else_ledger.rs compiles these).
+    let out = transpile_str(
+        r#"
+        pub struct Tracked { pub id: u32 }
+        pub fn bump(o: &mut Option<Tracked>) -> u32 {
+            let t = if let Some(t) = o { t } else { return 0 };
+            t.id += 1;
+            t.id
+        }
+        pub struct H { pub t: Option<Tracked> }
+        impl H {
+            pub fn slot(&mut self) -> &mut Option<Tracked> { &mut self.t }
+            pub fn bump_slot(&mut self) -> u32 {
+                let t = if let Some(t) = self.slot() { t } else { return 0 };
+                t.id += 1;
+                t.id
+            }
+        }
+        #[derive(Clone, Copy)]
+        pub struct P { pub a: Option<u32>, pub b: u32 }
+        pub struct Q { pub p: Option<P> }
+        impl Q {
+            pub fn read(&mut self) -> u32 {
+                let p = if let Some(p) = self.p { p } else { return 0 };
+                p.b
+            }
+        }
+        "#,
+    );
+    // The binding, then the guard on the same name (numbered in emission order).
+    let guarded = |scrutinee: &str| {
+        (0..3).any(|n| {
+            out.contains(&format!(
+                "auto&& _iflet_scrutinee{n} = {scrutinee};\n    \
+                 static_assert(!std::is_lvalue_reference_v<decltype(_iflet_scrutinee{n})>, \
+                 \"rusty-cpp: "
+            ))
+        })
+    };
+    assert!(guarded("o"), "`&mut Option<T>` parameter, got:\n{out}");
+    assert!(guarded("this->slot()"), "a method returning `&mut Option<T>`, got:\n{out}");
+    assert!(guarded("this->p"), "a Copy payload in a field, got:\n{out}");
+    assert_eq!(
+        out.matches("static_assert(!std::is_lvalue_reference_v<").count(),
+        3,
+        "got:\n{out}"
+    );
+}
+
+#[test]
+fn if_let_value_with_a_diverging_else_fails_closed_outside_the_binding_shape() {
+    // A then branch that computes a value needs storage typed from it (the
+    // tail inference typed `v + 1` on a u32 as int32_t), and a mutable binding
+    // over a reference payload would assign through the reference. Neither is
+    // lowered: both keep the form that does not compile (`emplace(return`)
+    // and carry a `TODO transpiler` hand slot.
+    let out = transpile_str(
+        r#"
+        struct Inner { weak: u32 }
+        struct Handle { inner: Option<Inner>, other: Inner }
+        impl Handle {
+            fn inner(&self) -> Option<&Inner> { self.inner.as_ref() }
+            fn reseat(&self) -> u32 {
+                let mut inner = if let Some(inner) = self.inner() { inner } else { return 0 };
+                inner = &self.other;
+                inner.weak
+            }
+        }
+        fn plus_one(o: Option<u32>) -> u32 {
+            let v = if let Some(v) = o { v + 1 } else { return 0 };
+            v
+        }
+        "#,
+    );
+    assert_eq!(out.matches("emplace(return").count(), 2, "got:\n{out}");
+    assert!(!out.contains("_iflet_scrutinee0"), "got:\n{out}");
+    let marker = "// TODO transpiler: `let x = if let P(v) = e { v } else { return .. };`";
+    assert_eq!(out.matches(marker).count(), 2, "got:\n{out}");
+    assert_eq!(
+        crate::slots::detect_slots("t.cppm", &out)
+            .iter()
+            .filter(|slot| slot.marker_text.contains("let x = if let P(v)"))
+            .count(),
+        2,
+        "the slot manifest counts both, got:\n{out}"
+    );
+}
+
+#[test]
 fn test_leaf10540_if_let_lazy_optional_probe_avoids_try_macro_decltype() {
     let out = transpile_str(
         r#"

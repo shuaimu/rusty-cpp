@@ -204,6 +204,30 @@ public:
         return Box(p, std::move(alloc_inst));
     }
 
+    // Rust's `Box::try_new(value)` / `Box::try_new_in(value, alloc)`: new_in
+    // that reports an allocation failure as `Err(AllocError)` instead of
+    // calling handle_alloc_error. rc.rs's `Rc::try_new` and sync.rs's
+    // `Arc::try_new` box their inner block through it.
+    // @lifetime: owned
+    static rusty::Result<Box, rusty::alloc::AllocError> try_new(T value)
+        requires std::is_default_constructible_v<A>
+    {
+        return try_new_in(std::move(value), A{});
+    }
+
+    // @lifetime: owned
+    static rusty::Result<Box, rusty::alloc::AllocError> try_new_in(T value, A alloc_inst) {
+        constexpr auto layout = rusty::alloc::Layout::for_value<T>();
+        auto result = alloc_inst.allocate(layout);
+        if (result.is_err()) {
+            return rusty::Result<Box, rusty::alloc::AllocError>::Err(rusty::alloc::AllocError{});
+        }
+        auto raw = result.unwrap();
+        // @unsafe { placement-new into freshly allocated raw bytes }
+        T* p = ::new (static_cast<void*>(raw.as_ptr())) T(std::move(value));
+        return rusty::Result<Box, rusty::alloc::AllocError>::Ok(Box(p, std::move(alloc_inst)));
+    }
+
     // In-place construct a T from forwarded args, without an intermediate
     // value-move. Used by `make_box(args...)`.
     template<typename... Args>

@@ -10,6 +10,139 @@ The bridge stub (`rc_port_stub.cppm`) that re-exported the hand-written
 `rusty::Rc<T>` has been retired — the transpiler-side blockers (Box T
 deduction, generic match-arm unwrap, etc.) all landed upstream.
 
+## Regenerating, and what guards the drop paths
+
+`transpiled/rc_port/rc_port.cppm` must be exactly what the pipeline produces:
+
+```bash
+cargo build --release -p rusty-cpp-transpiler      # target/release/rusty-cpp-transpiler
+TMPDIR=<scratch> bash docs/port_regen/regen_diff.sh rc_port --keep
+cp <scratch>/regen_rc_port.*/out/rc_port.cppm transpiled/rc_port/
+```
+
+Never hand-edit the vendored file: the next regeneration drops the edit.
+That is how `~Weak`'s deallocation was lost. ee176106 added it to the
+vendored file by hand, the patcher still wrote a decrement-only `~Weak`, and
+1feb432b regenerated without it, so every Rc leaked its block. A fix belongs in
+the transpiler or in `post_transpile_patch.py`. Run the patcher once, on fresh
+transpiler output: it is not fully idempotent (the orphan-impl wrap and one
+comment rewrite apply again on a second run).
+
+What guards the block-freeing paths:
+- the patcher fails (exit 2) when a required rule finds no anchor, instead
+  of skipping;
+- `check_drop_paths` fails the patcher (exit 3) when `~Rc`, `~Weak`,
+  `~UniqueRc`, `~UniqueRcUninit`, `drop_slow`, `make_mut`, `try_unwrap` or
+  `try_new_in` lost what rc.rs requires: the forgotten-flag and dangling
+  early returns, the decrement, the `== 0` test, deallocation through the
+  stored allocator, no default-constructed allocator, no allocator clone in
+  `drop_slow`, `make_mut`'s `dec_strong` / `dec_weak` and `try_unwrap`'s
+  `dec_strong`. In `drop_slow` it also checks the order: the guard that frees
+  the block is declared before the value drop, its scope is still open there,
+  and nothing outside it frees the block first;
+- `regen_diff.sh` exits with the patcher's status;
+- `post_transpile_patch.py --check-drop-paths transpiled/rc_port` runs the
+  same check read-only over the vendored file, and the transpiler's cargo
+  suite runs that (`transpiler/tests/vendored_port_drop_paths.rs`), so
+  `gate.sh` sees it (its `cd transpiler && cargo test --release`). CI's
+  `cargo test` runs only the root package's tests, not this one;
+- `tests/rc_port_alloc_accounting_test.cpp` counts blocks (a counting
+  allocator whose instances own a share of their ledger, and counting
+  aligned `operator new`/`delete` for Global), allocator instances and value
+  drops. CMake also builds it under ASan/LSan as
+  `rc_port_alloc_accounting_asan_test`; `gate.sh --with-cache` runs both.
+
+### Where the port departs from rc.rs, on purpose
+
+- `drop_slow`: rc.rs drops a temporary `Weak { ptr, alloc: &self.alloc }`
+  (a `Weak<T, &A>`). The port's `Weak<T, A>` owns its allocator, so the patcher
+  writes that borrowed Weak's drop as a local guard over the Rc's own
+  allocator. Dropping an `Rc<T, A>` needs no `A: Clone`, as in Rust.
+- `make_mut` with only Weaks outstanding: rc.rs `ptr::write`s the fresh Rc
+  over the old one and so never drops the old Rc's allocator (a clone of it
+  went into the fresh Rc). For a stateful allocator that leaks one instance.
+  The port destroys the old allocator before the write. It also move-
+  constructs the value into the fresh block and destroys the moved-from value
+  in place, where rc.rs relocates bytes.
+- `try_new_in`, `from_box_in`, `clone_from_ref_in`, `try_clone_from_ref_in`,
+  `UniqueRc::new_in`, `try_unwrap`: hand ports (the port Box has no raw-parts
+  API; `Clone::clone` is copy construction).
+
+### Entry points that do not compile when instantiated
+
+They fail at compile time, never at run time. Measured with one
+`-fsyntax-only` probe each against the vendored BMI:
+- `Rc<int>::map(rc, f)`: a `MaybeUninit<int>*` where a `const int*` is
+  expected;
+- `Rc<std::string>::from(std::span<const std::string>)` (rc.rs's
+  `From<&[T]>` for a non-`Copy` T): the impl is instantiated with
+  `A = std::string`;
+- `Rc<int>::copy_from_slice(std::span<const int>)`: an `RcInner<span>*`
+  where an `RcInner<int>*` is expected;
+- `Rc<G>::new_cyclic(f)`: a `MaybeUninit<G>` where a `Weak<G>` is
+  expected;
+- `Rc<std::string>::new_uninit()` + `assume_init()`:
+  `__TemplateArgs<MaybeUninit<std::string>>` is not specialized.
+
+No test instantiates the `Rc<str>` / `Rc<dyn Any>` paths, the other
+`new_uninit*` / `new_zeroed*` / `allocate_for_layout` entry points or
+`~UniqueRcUninit`, so they are at most compile-checked as templates.
+
+`increment_strong_count` / `decrement_strong_count` compile (the runtime's
+`rusty::clone` has an overload for `ManuallyDrop`, rc.rs's derived `Clone`;
+it is not a `clone()` member, which would change how `Result` and
+`push_collect_item` copy a `ManuallyDrop`) and so does `Rc::try_new` (the
+runtime's `Box::try_new`); the accounting test instantiates both.
+
+### Known open items
+
+- A move constructor that throws while `new_in` / `try_new_in` moves the value
+  into the freshly allocated block leaks the block (a review probe: 24 bytes
+  in 1 allocation under LSan). `Box::new_in` has the same allocate-then-
+  construct shape and the same leak at dbfe3b9b (measured: 32032 bytes in
+  1001 allocations for 1001 throws of a 32-byte payload, with dbfe3b9b's
+  headers and with this branch's). Rust's moves cannot fail.
+- `from_box_in` takes a clone of the Box's allocator (`rusty::clone(
+  src.allocator())`), where rc.rs moves it into the Rc, so it requires a
+  copyable allocator: with a move-only one it does not compile ("call to
+  deleted constructor").
+
+### Follow-ups
+
+- `transpiled/rc_tests_port` cannot be regenerated: the transpiler exits 101
+  on `Rc<auto>::new_cyclic(...)` (an `auto` template argument leaks from the
+  closure's return type), as it did before this branch.
+  The 61-test suite is usable only as vendored.
+- `let x = if let P(v) = e { v } else { return .. };` (rc.rs's `~Weak`) is
+  lowered as let-else, `auto&& s = e; static_assert(..); if (!(s.is_some()))
+  { return ..; } decltype(auto) x = s.unwrap();`, for `Some` / `Ok` / `Err`,
+  an immutable untyped `x` and a then branch that is exactly `v`. The output
+  compiles only when `e` is a temporary, such as rc.rs's `self.inner()`,
+  which returns the Option by value. Over a place, `unwrap()` would move the
+  payload out and empty it, where Rust borrows (an `&mut Option<T>`
+  parameter, or a method returning one) or copies (a Copy payload in a
+  field), so the `static_assert` rejects every lvalue scrutinee when the C++
+  is compiled. That includes a by-value parameter or local, which Rust
+  moves whole. Every other if-let value
+  that reaches this lowering with a `return` tail as its else (`{ v + 1 }`,
+  `let mut x`, an `.as_mut()` scrutinee) keeps the old form, which does not
+  compile (`.emplace(return ..)`), and carries a `TODO transpiler` hand slot.
+  A typed `let x: T = if let ..` never reaches it: it takes the ternary
+  lowering, `(... ? v : return ..)`, which does not compile either.
+- The semicolon form, `else { return ..; }`, is a statement, not a tail, and
+  keeps the default-initialized lowering it had before this branch: it needs
+  a default-constructible type, and it copies an `&T` payload (for a Clone +
+  Drop `U`, a probe ran 2 Clone and 3 Drop calls per evaluation where Rust
+  runs none).
+- A bare `break` / `continue` else branch in an if-let value takes the
+  ternary lowering and emits `(... ? v : continue)`, which does not compile.
+- Deref coercion of a `ManuallyDrop` at a call argument (`&**x`) is patched
+  only at `Rc::into_raw_with_allocator` and `UniqueRc::unwrap`.
+- The transpiler no longer emits the `impl Default` free functions of
+  `Rc<T>`, `Rc<str>`, `Rc<[T]>` and `Weak<T>` (their `impls_Default` markers
+  stay true); `rusty::default_like` reaches the members `Rc::default_` and
+  `Weak::default_`.
+
 
 
 Vendored `library/alloc/src/rc.rs` (5094 LOC) →

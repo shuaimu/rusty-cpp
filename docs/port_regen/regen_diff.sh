@@ -23,7 +23,7 @@ SRC_ROOT="$(rustc --print sysroot)/lib/rustlib/src/rust/library"
 VENDORED="$REPO_ROOT/transpiled/$PORT"
 PATCHER="$REPO_ROOT/docs/$PORT/post_transpile_patch.py"
 PREP="$REPO_ROOT/docs/$PORT/prep.sh"
-WORK="$(mktemp -d "/tmp/regen_${PORT}.XXXXXX")"
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/regen_${PORT}.XXXXXX")"
 trap '[[ "$KEEP" == "--keep" ]] || rm -rf "$WORK"' EXIT
 
 [[ -d "$VENDORED" ]] || { echo "no vendored port at $VENDORED" >&2; exit 2; }
@@ -160,7 +160,17 @@ dump_auto=()
   --crate "$WORK/crate/Cargo.toml" --in-umbrella-closure "${ns_flag[@]}" --output-dir "$WORK/out" > "$WORK/transpile.log" 2>&1
 tx=$?
 echo "transpile exit=$tx  ($(grep -c error: "$WORK/transpile.log" 2>/dev/null) error lines)"
-[[ -f "$PATCHER" ]] && python3 "$PATCHER" "$WORK/out" > "$WORK/patch.log" 2>&1
+px=0
+if [[ -f "$PATCHER" ]]; then
+  python3 "$PATCHER" "$WORK/out" > "$WORK/patch.log" 2>&1
+  px=$?
+fi
+# A patcher that refuses its input (a required rule found no anchor, or rc_port's
+# drop-path check failed) must fail the regeneration, not scroll past.
+if [[ $px -ne 0 ]]; then
+  echo "patcher FAILED (exit=$px):"
+  grep -E '^error' "$WORK/patch.log" | sed 's/^/  /'
+fi
 echo "patcher: applied=$(grep -c '^  applied:' "$WORK/patch.log" 2>/dev/null)  skipped=$(grep -c '^  skipped:' "$WORK/patch.log" 2>/dev/null)  (skipped == 'already-applied OR anchor-drifted-no-op')"
 
 # ── Diff (content-level, module-boundary-agnostic) ───────────────────────
@@ -179,3 +189,4 @@ echo "  lines ONLY in regen    (prelude/transpiler drift):  $(wc -l < "$WORK/onl
 echo
 echo "  → inspect $WORK/only_vendored.txt for content the recipe fails to"
 echo "    reproduce (real losses, minus stale-prelude noise)."
+exit $px

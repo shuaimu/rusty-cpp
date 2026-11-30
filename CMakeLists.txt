@@ -780,6 +780,12 @@ set(TEST_SOURCES
     # rc_port — Phase B/C bridge (stub module re-exports hand-written
     # rusty::Rc<T>). Smoke test constructs an Rc<int>(42) and clones.
     tests/rc_port_module_test.cpp
+    # Every RcInner block is freed exactly when the last Weak goes, through
+    # the allocator that allocated it, and every value is dropped once:
+    # a stateful counting allocator plus counting aligned operator new/delete
+    # (also built under AddressSanitizer below). The 1feb432b re-vendoring
+    # lost ~Weak's deallocation and nothing here counted blocks.
+    tests/rc_port_alloc_accounting_test.cpp
     tests/arc_port_module_test.cpp
     tests/vec_deque_port_module_test.cpp
     tests/linked_list_port_module_test.cpp
@@ -1052,6 +1058,37 @@ if(RUSTY_HAVE_TSAN_LIBCXX)
     set_tests_properties(rusty_once_sync_tsan_test PROPERTIES
         ENVIRONMENT "TSAN_OPTIONS=halt_on_error=1:exitcode=66")
     list(APPEND TEST_TARGETS rusty_once_sync_tsan_test.out)
+endif()
+
+# rc_port_alloc_accounting_asan_test — the accounting test above under
+# AddressSanitizer + LeakSanitizer. Its default-aligned payloads go through
+# malloc, which the counting operator new/delete cannot see; LeakSanitizer
+# does, and ASan sees a block freed twice or used after the last Weak freed
+# it. CMake builds this target its own rc_port BMI with these flags (a
+# synthesized `rc_port@synth_*` BMI, since a BMI must match its importer's
+# options); librc_port.a is linked uninstrumented, and the templates the test
+# instantiates are compiled in this TU. Any report fails the test. Built only
+# where clang can link -fsanitize=address.
+set(_rusty_asan_flags -fsanitize=address -fno-omit-frame-pointer)
+set(CMAKE_REQUIRED_FLAGS "-fsanitize=address")
+set(CMAKE_REQUIRED_LINK_OPTIONS -fsanitize=address)
+check_cxx_source_compiles("#include <memory>
+int main() { auto p = std::make_unique<int>(1); return *p - 1; }"
+    RUSTY_HAVE_ASAN)
+unset(CMAKE_REQUIRED_FLAGS)
+unset(CMAKE_REQUIRED_LINK_OPTIONS)
+if(RUSTY_HAVE_ASAN AND TARGET rc_port)
+    add_executable(rc_port_alloc_accounting_asan_test.out tests/rc_port_alloc_accounting_test.cpp)
+    target_include_directories(rc_port_alloc_accounting_asan_test.out PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+    target_compile_features(rc_port_alloc_accounting_asan_test.out PRIVATE cxx_std_23)
+    target_link_libraries(rc_port_alloc_accounting_asan_test.out PRIVATE rc_port Threads::Threads)
+    # -march=native: must match the rc_port BMI's target features.
+    target_compile_options(rc_port_alloc_accounting_asan_test.out PRIVATE ${_rusty_asan_flags} -O1 -g -march=native)
+    target_link_options(rc_port_alloc_accounting_asan_test.out PRIVATE ${_rusty_asan_flags})
+    add_test(NAME rc_port_alloc_accounting_asan_test COMMAND rc_port_alloc_accounting_asan_test.out)
+    set_tests_properties(rc_port_alloc_accounting_asan_test PROPERTIES
+        ENVIRONMENT "ASAN_OPTIONS=detect_leaks=1:halt_on_error=1:exitcode=66")
+    list(APPEND TEST_TARGETS rc_port_alloc_accounting_asan_test.out)
 endif()
 
 add_custom_target(run-tests
