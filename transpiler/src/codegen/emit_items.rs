@@ -3176,9 +3176,23 @@ impl CodeGen {
             } else {
                 format!("{}(const {}&) = {};", name, name, copy_disposition)
             };
+            // Assignment takes the right side BEFORE it destroys `*this`.
+            // Rust's `*place = value` evaluates `value` first and only then
+            // drops the old value, so the right side may live inside what
+            // the left side owns: `a = a.next.clone()`, or in C++
+            // `a = *a->next` / `a = std::move(*a->next)` for an `Rc<Node>`
+            // whose node holds the next Rc. Destroying first frees that
+            // node, and the copy / move then reads freed memory
+            // (heap-use-after-free under ASan; std::shared_ptr has the same
+            // order as Rust). One extra move construction per assignment.
+            // The temporary is named `_rusty_rhs` unless the struct itself is:
+            // after the temporary's declaration the operator spells only the
+            // struct's name (`this->~T()`, `new (this) T(..)`) and `std`, so a
+            // name that differs from the struct's cannot hide anything it uses.
+            let rhs = if name == "_rusty_rhs" { "_rusty_rhs_" } else { "_rusty_rhs" };
             let copy_assign_line = if clone_backed_copy {
                 format!(
-                    "{n}& operator=(const {n}& other) {{ if (this != &other) {{ this->~{n}(); new (this) {n}(other.clone()); }} return *this; }}",
+                    "{n}& operator=(const {n}& other) {{ if (this != &other) {{ {n} {rhs}(other.clone()); this->~{n}(); new (this) {n}(std::move({rhs})); }} return *this; }}",
                     n = name
                 )
             } else {
@@ -3186,6 +3200,19 @@ impl CodeGen {
                     "{}& operator=(const {}&) = {};",
                     name, name, copy_disposition
                 )
+            };
+            // A pinned (`PhantomPinned`, !Unpin) struct has its move
+            // constructor deleted, so its copy assignment cannot hold the
+            // clone in a temporary and move it in: it keeps constructing the
+            // clone in place (a prvalue, no move), after destroying `*this`.
+            // A right side that lives inside `*this` is not supported there.
+            let pinned_copy_assign_line = if clone_backed_copy {
+                format!(
+                    "{n}& operator=(const {n}& other) {{ if (this != &other) {{ this->~{n}(); new (this) {n}(other.clone()); }} return *this; }}",
+                    n = name
+                )
+            } else {
+                copy_assign_line.clone()
             };
             match &s.fields {
                 syn::Fields::Named(fields) => {
@@ -3254,7 +3281,7 @@ impl CodeGen {
                     // can still set it; the destructor still gates on it).
                     if self.struct_fields_have_phantom_pinned(&s.fields) {
                         self.writeln(&format!("{}({}&&) = delete;", name, name));
-                        self.writeln(&copy_assign_line);
+                        self.writeln(&pinned_copy_assign_line);
                         self.writeln(&format!("{}& operator=({}&&) = delete;", name, name));
                     } else {
 
@@ -3310,8 +3337,9 @@ impl CodeGen {
                     self.writeln("return *this;");
                     self.indent -= 1;
                     self.writeln("}");
+                    self.writeln(&format!("{} {}(std::move(other));", name, rhs));
                     self.writeln(&format!("this->~{}();", name));
-                    self.writeln(&format!("new (this) {}(std::move(other));", name));
+                    self.writeln(&format!("new (this) {}(std::move({}));", name, rhs));
                     self.writeln("return *this;");
                     self.indent -= 1;
                     self.writeln("}");
@@ -3409,8 +3437,9 @@ impl CodeGen {
                     self.writeln("return *this;");
                     self.indent -= 1;
                     self.writeln("}");
+                    self.writeln(&format!("{} {}(std::move(other));", name, rhs));
                     self.writeln(&format!("this->~{}();", name));
-                    self.writeln(&format!("new (this) {}(std::move(other));", name));
+                    self.writeln(&format!("new (this) {}(std::move({}));", name, rhs));
                     self.writeln("return *this;");
                     self.indent -= 1;
                     self.writeln("}");
@@ -3444,8 +3473,9 @@ impl CodeGen {
                     self.writeln("return *this;");
                     self.indent -= 1;
                     self.writeln("}");
+                    self.writeln(&format!("{} {}(std::move(other));", name, rhs));
                     self.writeln(&format!("this->~{}();", name));
-                    self.writeln(&format!("new (this) {}(std::move(other));", name));
+                    self.writeln(&format!("new (this) {}(std::move({}));", name, rhs));
                     self.writeln("return *this;");
                     self.indent -= 1;
                     self.writeln("}");

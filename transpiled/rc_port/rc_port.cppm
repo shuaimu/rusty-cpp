@@ -3615,13 +3615,14 @@ struct Rc {
         this->_rusty_forgotten = other._rusty_forgotten;
         other._rusty_forgotten = true;
     }
-    Rc& operator=(const Rc& other) { if (this != &other) { this->~Rc(); new (this) Rc(other.clone()); } return *this; }
+    Rc& operator=(const Rc& other) { if (this != &other) { Rc _rusty_rhs(other.clone()); this->~Rc(); new (this) Rc(std::move(_rusty_rhs)); } return *this; }
     Rc& operator=(Rc&& other) noexcept {
         if (this == &other) {
             return *this;
         }
+        Rc _rusty_rhs(std::move(other));
         this->~Rc();
-        new (this) Rc(std::move(other));
+        new (this) Rc(std::move(_rusty_rhs));
         return *this;
     }
     void rusty_mark_forgotten() const noexcept { _rusty_forgotten = true; rusty::detail::mark_forgotten_if_supported(this->ptr); rusty::detail::mark_forgotten_if_supported(this->phantom); rusty::detail::mark_forgotten_if_supported(this->alloc); }
@@ -4092,8 +4093,9 @@ return reinterpret_cast<std::add_pointer_t<RcInner<std::span<const rusty::MaybeU
             if (this == &other) {
                 return *this;
             }
+            Guard _rusty_rhs(std::move(other));
             this->~Guard();
-            new (this) Guard(std::move(other));
+            new (this) Guard(std::move(_rusty_rhs));
             return *this;
         }
         void rusty_mark_forgotten() const noexcept { _rusty_forgotten = true; rusty::detail::mark_forgotten_if_supported(this->mem); rusty::detail::mark_forgotten_if_supported(this->elems); rusty::detail::mark_forgotten_if_supported(this->layout); rusty::detail::mark_forgotten_if_supported(this->n_elems); }
@@ -4349,13 +4351,14 @@ struct Weak {
         this->_rusty_forgotten = other._rusty_forgotten;
         other._rusty_forgotten = true;
     }
-    Weak& operator=(const Weak& other) { if (this != &other) { this->~Weak(); new (this) Weak(other.clone()); } return *this; }
+    Weak& operator=(const Weak& other) { if (this != &other) { Weak _rusty_rhs(other.clone()); this->~Weak(); new (this) Weak(std::move(_rusty_rhs)); } return *this; }
     Weak& operator=(Weak&& other) noexcept {
         if (this == &other) {
             return *this;
         }
+        Weak _rusty_rhs(std::move(other));
         this->~Weak();
-        new (this) Weak(std::move(other));
+        new (this) Weak(std::move(_rusty_rhs));
         return *this;
     }
     void rusty_mark_forgotten() const noexcept { _rusty_forgotten = true; rusty::detail::mark_forgotten_if_supported(this->ptr); rusty::detail::mark_forgotten_if_supported(this->alloc); }
@@ -4542,8 +4545,9 @@ struct UniqueRc {
         if (this == &other) {
             return *this;
         }
+        UniqueRc _rusty_rhs(std::move(other));
         this->~UniqueRc();
-        new (this) UniqueRc(std::move(other));
+        new (this) UniqueRc(std::move(_rusty_rhs));
         return *this;
     }
     void rusty_mark_forgotten() const noexcept { _rusty_forgotten = true; rusty::detail::mark_forgotten_if_supported(this->ptr); rusty::detail::mark_forgotten_if_supported(this->_marker); rusty::detail::mark_forgotten_if_supported(this->_marker2); rusty::detail::mark_forgotten_if_supported(this->alloc); }
@@ -4754,8 +4758,9 @@ struct UniqueRcUninit {
         if (this == &other) {
             return *this;
         }
+        UniqueRcUninit _rusty_rhs(std::move(other));
         this->~UniqueRcUninit();
-        new (this) UniqueRcUninit(std::move(other));
+        new (this) UniqueRcUninit(std::move(_rusty_rhs));
         return *this;
     }
     void rusty_mark_forgotten() const noexcept { _rusty_forgotten = true; rusty::detail::mark_forgotten_if_supported(this->ptr); rusty::detail::mark_forgotten_if_supported(this->layout_for_value); rusty::detail::mark_forgotten_if_supported(this->alloc); }

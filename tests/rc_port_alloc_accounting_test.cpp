@@ -35,6 +35,7 @@ import rc_port;
 #include <cstdio>
 #include <cstdlib>
 #include <new>
+#include <optional>
 
 using rusty::rc::Rc;
 using rusty::rc::UniqueRc;
@@ -734,6 +735,56 @@ static void counting_make_mut() {
     check_ledger_balanced(l, 4);
 }
 
+// Assignment takes the right side before it destroys the left. Here the
+// right side lives inside the node the left side is the last owner of
+// (`a = *a->next`): Rust (`a = a.next.clone().unwrap()`) and std::shared_ptr
+// read it first. The generated operators used to run `this->~Rc()` first,
+// which freed the node, and then cloned / moved out of it: a
+// heap-use-after-free that the ASan build reports (the plain build may not
+// notice).
+struct Node {
+    int v;
+    std::optional<Rc<Node>> next;
+};
+static void assignment_reads_the_right_side_first() {
+    int obj0 = g_live;
+    {
+        Rc<Node> a = Rc<Node>::new_(Node{1, Rc<Node>::new_(Node{2, std::nullopt})});
+        a = *a->next;  // copy assignment
+        CHECK(a->v == 2);
+        CHECK(Rc<Node>::strong_count(a) == 1);
+    }
+    {
+        Rc<Node> a = Rc<Node>::new_(Node{1, Rc<Node>::new_(Node{2, std::nullopt})});
+        a = std::move(*a->next);  // move assignment
+        CHECK(a->v == 2);
+        CHECK(Rc<Node>::strong_count(a) == 1);
+    }
+    {
+        Rc<Node> cur = Rc<Node>::new_(Node{1, Rc<Node>::new_(Node{2, Rc<Node>::new_(Node{3, std::nullopt})})});
+        int seen = 0;
+        while (cur->next.has_value()) {
+            cur = *cur->next;  // a list walk that releases each node behind it
+            ++seen;
+        }
+        CHECK(seen == 2);
+        CHECK(cur->v == 3);
+    }
+    {
+        auto a = Rc<Node>::new_(Node{1, std::nullopt});
+        auto w = Rc<Node>::downgrade(a);
+        auto keep = a.clone();
+        w = Rc<Node>::downgrade(keep);  // Weak move assignment
+        Weak<Node> w2 = w;
+        w2 = w;                         // Weak copy assignment
+        Rc<Node>& alias = a;
+        a = alias;                      // self copy assignment
+        CHECK(Rc<Node>::strong_count(a) == 2);
+        CHECK(Rc<Node>::weak_count(a) == 2);
+    }
+    CHECK(g_live == obj0);
+}
+
 // Rc over a move-only allocator: new_in, drop (the last strong reference
 // frees the block through the Rc's own allocator), try_unwrap, into_inner.
 static void move_only_allocator() {
@@ -796,6 +847,7 @@ int main() {
     run_global<Plain>("default-aligned (LeakSanitizer)");
     run("cycle broken by Weak (over-aligned)", cycle_broken_by_weak<64>);
     run("cycle broken by Weak (default-aligned)", cycle_broken_by_weak<8>);
+    run("assignment reads the right side first", assignment_reads_the_right_side_first);
     std::printf(" counting allocator:\n");
     run("new_in + clone + downgrade", counting_new_in_and_drop);
     run("Weak outlives Rc", counting_weak_outlives_rc);

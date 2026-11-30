@@ -1484,7 +1484,8 @@ def _alloc_specific(cpp_out: Path):
         )
         t = t.replace(
             "IntoIter& operator=(const IntoIter& other) { if (this != &other) "
-            "{ this->~IntoIter(); new (this) IntoIter(other.clone()); } return *this; }\n",
+            "{ IntoIter _rusty_rhs(other.clone()); this->~IntoIter(); "
+            "new (this) IntoIter(std::move(_rusty_rhs)); } return *this; }\n",
             "IntoIter& operator=(const IntoIter&) = delete;\n",
         )
         # (b15) BTreeMap root re-seeding: BorrowType unbound — the root field

@@ -1212,7 +1212,7 @@ def _vecdeque_real_clone_and_clone_backed_copy(text: str) -> str:
         "    VecDeque(const VecDeque& other) : VecDeque(other.clone()) {}")
     text = text.replace(
         "    VecDeque& operator=(const VecDeque&) = default;",
-        "    VecDeque& operator=(const VecDeque& other) { if (this != &other) { this->~VecDeque(); new (this) VecDeque(other.clone()); } return *this; }")
+        "    VecDeque& operator=(const VecDeque& other) { if (this != &other) { VecDeque _rusty_rhs(other.clone()); this->~VecDeque(); new (this) VecDeque(std::move(_rusty_rhs)); } return *this; }")
     return text
 
 

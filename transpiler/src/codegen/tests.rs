@@ -38525,8 +38525,160 @@ fn test_leaf10528_drop_struct_move_assignment_reconstructs_via_move_ctor() {
     );
     assert!(out.contains("Holder& operator=(Holder&& other) noexcept {"));
     assert!(out.contains("this->~Holder();"));
-    assert!(out.contains("new (this) Holder(std::move(other));"));
+    // The right side is taken before `*this` is destroyed (it may live inside
+    // what `*this` owns); see the aliasing test below.
+    assert!(out.contains("Holder _rusty_rhs(std::move(other));"));
+    assert!(out.contains("new (this) Holder(std::move(_rusty_rhs));"));
     assert!(!out.contains("Holder& operator=(Holder&& other) noexcept = default;"));
+}
+
+#[test]
+fn pinned_drop_struct_copy_assignment_destroys_before_it_clones() {
+    // `PhantomPinned` deletes the move constructor, so the copy assignment of
+    // a pinned Clone + Drop struct cannot hold the clone in a temporary and
+    // move it in: it keeps the destroy-first form, which constructs the clone
+    // in place (a prvalue, no move). Drop of the old value runs before Clone
+    // there, the reverse of Rust, and a right side inside `*this` is not
+    // supported. The struct is generic because a non-generic one does not
+    // compile at all (its copy constructor delegates to the deleted move
+    // constructor); in a class template the operator is instantiated only when
+    // used, and with the temporary form that use would stop compiling.
+    let out = transpile_str(
+        r#"
+        use std::marker::PhantomPinned;
+        pub struct Pinned<T: Clone> { pub v: T, _pin: PhantomPinned }
+        impl<T: Clone> Clone for Pinned<T> {
+            fn clone(&self) -> Self { Pinned { v: self.v.clone(), _pin: PhantomPinned } }
+        }
+        impl<T: Clone> Drop for Pinned<T> { fn drop(&mut self) {} }
+    "#,
+    );
+    assert!(out.contains("template<typename T>"), "got:\n{out}");
+    assert!(out.contains("Pinned(Pinned&&) = delete;"), "got:\n{out}");
+    assert!(
+        out.contains("Pinned& operator=(const Pinned& other) { if (this != &other) { this->~Pinned(); new (this) Pinned(other.clone()); } return *this; }"),
+        "got:\n{out}"
+    );
+    assert!(!out.contains("_rusty_rhs"), "got:\n{out}");
+}
+
+/// The move assignment of `n` takes the right side into a temporary, then
+/// destroys `*this`, then rebuilds it from the temporary.
+fn assert_move_assignment_takes_the_right_side_first(out: &str, n: &str, rhs: &str) {
+    let mv = out
+        .find(&format!("{n}& operator=({n}&& other) noexcept {{"))
+        .unwrap_or_else(|| panic!("{n}: no move assignment, got:\n{out}"));
+    let body = &out[mv..];
+    let take = body
+        .find(&format!("{n} {rhs}(std::move(other));"))
+        .unwrap_or_else(|| panic!("{n}: does not take the right side, got:\n{body}"));
+    let destroy = body
+        .find(&format!("this->~{n}();"))
+        .unwrap_or_else(|| panic!("{n}: does not destroy *this, got:\n{body}"));
+    let rebuild = body
+        .find(&format!("new (this) {n}(std::move({rhs}));"))
+        .unwrap_or_else(|| panic!("{n}: does not rebuild from the temporary, got:\n{body}"));
+    assert!(take < destroy && destroy < rebuild, "{n}: order take, destroy, rebuild; got:\n{body}");
+    assert!(!out.contains(&format!("new (this) {n}(std::move(other));")), "got:\n{out}");
+}
+
+#[test]
+fn drop_tuple_struct_move_assignment_takes_the_right_side_first() {
+    // The tuple-struct move assignment is its own emit site. Destroy-first
+    // there is a heap-use-after-free on `t = std::move(*t._1)` when the right
+    // side lives inside what `*this` owns.
+    let out = transpile_str(
+        r#"
+        struct Pair(rusty::String, u32);
+        impl Drop for Pair {
+            fn drop(&mut self) {}
+        }
+    "#,
+    );
+    assert!(out.contains("Pair(Pair&& other) noexcept"), "got:\n{out}");
+    assert_move_assignment_takes_the_right_side_first(&out, "Pair", "_rusty_rhs");
+}
+
+#[test]
+fn drop_unit_struct_move_assignment_takes_the_right_side_first() {
+    // The unit-struct move assignment is its own emit site (Lion's
+    // CurrentTaskGuard is one): a unit struct owns no storage that could
+    // alias, but its operator keeps the same order as the others.
+    let out = transpile_str(
+        r#"
+        struct Token;
+        impl Drop for Token {
+            fn drop(&mut self) {}
+        }
+    "#,
+    );
+    assert!(out.contains("Token(Token&& other) noexcept"), "got:\n{out}");
+    assert_move_assignment_takes_the_right_side_first(&out, "Token", "_rusty_rhs");
+}
+
+#[test]
+fn drop_struct_named_like_the_assignment_temporary_takes_another_name() {
+    // After the temporary's declaration the operator spells the struct's own
+    // name (`this->~T()`, `new (this) T(..)`): a struct named `_rusty_rhs`
+    // was hidden by its temporary ("must use struct tag to refer to type").
+    let out = transpile_str(
+        r#"
+        #[allow(non_camel_case_types)]
+        pub struct _rusty_rhs { pub v: rusty::String }
+        impl Clone for _rusty_rhs {
+            fn clone(&self) -> Self { _rusty_rhs { v: self.v.clone() } }
+        }
+        impl Drop for _rusty_rhs {
+            fn drop(&mut self) {}
+        }
+    "#,
+    );
+    let copy = "_rusty_rhs& operator=(const _rusty_rhs& other) { if (this != &other) { \
+                _rusty_rhs _rusty_rhs_(other.clone()); this->~_rusty_rhs(); \
+                new (this) _rusty_rhs(std::move(_rusty_rhs_)); } return *this; }";
+    assert!(out.contains(copy), "copy assignment, got:\n{out}");
+    assert_move_assignment_takes_the_right_side_first(&out, "_rusty_rhs", "_rusty_rhs_");
+    assert!(!out.contains("_rusty_rhs _rusty_rhs("), "got:\n{out}");
+}
+
+#[test]
+fn drop_struct_assignment_takes_the_right_side_before_destroying_the_left() {
+    // `a = *a->next` / `a = std::move(*a->next)` for an Rc whose node owns
+    // the next Rc: Rust evaluates the right side, then drops the old value.
+    // Destroying `*this` first freed the node the right side lives in, and
+    // the clone / move read freed memory (rc_port's Rc, Weak, UniqueRc and
+    // arc_port's Arc under ASan).
+    let out = transpile_str(
+        r#"
+        struct Handle {
+            value: rusty::String,
+        }
+
+        impl Clone for Handle {
+            fn clone(&self) -> Self {
+                Handle { value: self.value.clone() }
+            }
+        }
+
+        impl Drop for Handle {
+            fn drop(&mut self) {}
+        }
+    "#,
+    );
+    let copy = "Handle& operator=(const Handle& other) { if (this != &other) { \
+                Handle _rusty_rhs(other.clone()); this->~Handle(); \
+                new (this) Handle(std::move(_rusty_rhs)); } return *this; }";
+    assert!(out.contains(copy), "copy assignment, got:\n{out}");
+    let mv = out
+        .find("Handle& operator=(Handle&& other) noexcept {")
+        .unwrap_or_else(|| panic!("move assignment, got:\n{out}"));
+    let body = &out[mv..];
+    let take = body.find("Handle _rusty_rhs(std::move(other));").expect("takes other first");
+    let destroy = body.find("this->~Handle();").expect("destroys *this");
+    let rebuild = body.find("new (this) Handle(std::move(_rusty_rhs));").expect("rebuilds from the taken value");
+    assert!(take < destroy && destroy < rebuild, "order: take, destroy, rebuild; got:\n{body}");
+    assert!(!out.contains("new (this) Handle(std::move(other));"), "got:\n{out}");
+    assert!(!out.contains("new (this) Handle(other.clone());"), "got:\n{out}");
 }
 
 #[test]

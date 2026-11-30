@@ -48,8 +48,8 @@ What guards the block-freeing paths:
   `cargo test` runs only the root package's tests, not this one;
 - `tests/rc_port_alloc_accounting_test.cpp` counts blocks (a counting
   allocator whose instances own a share of their ledger, and counting
-  aligned `operator new`/`delete` for Global), allocator instances and value
-  drops. CMake also builds it under ASan/LSan as
+  aligned `operator new`/`delete` for Global), allocator instances, value
+  drops and assignment aliasing. CMake also builds it under ASan/LSan as
   `rc_port_alloc_accounting_asan_test`; `gate.sh --with-cache` runs both.
 
 ### Where the port departs from rc.rs, on purpose
@@ -94,8 +94,37 @@ it is not a `clone()` member, which would change how `Result` and
 `push_collect_item` copy a `ManuallyDrop`) and so does `Rc::try_new` (the
 runtime's `Box::try_new`); the accounting test instantiates both.
 
+### Assignment
+
+The transpiler's copy / move assignment of a Drop type takes the right side
+first (`Rc _rusty_rhs(other.clone()); this->~Rc(); new (this)
+Rc(std::move(_rusty_rhs));`), as Rust's `*place = value` does. It used to
+destroy `*this` first, so `a = *a->next` / `a = std::move(*a->next)` (the
+right side inside the node `a` last owns) read freed memory once ~Weak frees
+blocks again. The accounting test's assignment scenario is the guard (the
+ASan build reports heap-use-after-free with the old operators). The
+temporary is `_rusty_rhs`, or `_rusty_rhs_` for a struct named `_rusty_rhs`.
+
+A pinned struct (`PhantomPinned`, deleted move constructor) keeps the
+destroy-first copy assignment, `this->~T(); new (this) T(other.clone());`:
+its clone cannot be moved in from a temporary. The old value's Drop runs
+before Clone there, the reverse of Rust, and a right side inside `*this` is
+not supported. Only a generic pinned Clone struct reaches that operator (a
+class template instantiates it on use); a non-generic one does not compile
+at all, because its copy constructor delegates to the deleted move
+constructor. With the temporary form, the generic struct's copy assignment
+would stop compiling where it is used, so the exception stays.
+
 ### Known open items
 
+- Copy-assigning an Rc over a last owner whose value's destructor throws:
+  `Rc _rusty_rhs(other.clone()); this->~Rc(); new (this) Rc(..)` never reaches
+  the placement new, so the left side is left destroyed, pointing at a freed
+  block (a review probe, ASan: the next `Rc::strong_count` on it is a
+  heap-use-after-free). Rust's `*place = value` writes the new value even
+  when the old value's drop panics. The move assignment is `noexcept`, so
+  there the throw calls std::terminate. The destroy-first operators had the
+  same shape.
 - A move constructor that throws while `new_in` / `try_new_in` moves the value
   into the freshly allocated block leaks the block (a review probe: 24 bytes
   in 1 allocation under LSan). `Box::new_in` has the same allocate-then-
@@ -106,6 +135,15 @@ runtime's `Box::try_new`); the accounting test instantiates both.
   src.allocator())`), where rc.rs moves it into the Rc, so it requires a
   copyable allocator: with a move-only one it does not compile ("call to
   deleted constructor").
+- The vendored ports other than rc_port keep the destroy-first assignment
+  operators until they are next regenerated. In `transpiled/` at this
+  commit: alloc 57, vec_port 14, vec_deque_port 13, vec_tests_port 12,
+  vec_deque_tests_port 9, arc_port 7, btree_port 7, binary_heap_port 5,
+  std_port 5, hashbrown_port 4, linked_list_port 2, string_port 2,
+  rc_tests_port 1, rc_port 0.
+- A defaulted (memberwise) assignment of a non-Drop struct that holds an Rc
+  still assigns member by member; `node = *node.next_holder` can free the
+  source between two members, as with std::shared_ptr.
 
 ### Follow-ups
 
