@@ -6,6 +6,10 @@ Each theorem proves `Surface.ElabProg src P` (and `Core.WTProgram P`) for a conc
 source tree, so by `Statements.ElabCorrect` and `CheckComplete` the compiler is
 *required* to accept it. Also shows that the hypotheses are satisfiable at all.
 
+Before spec change 1 the premise of `letPrint_elab` was `x ≠ "self"`, and the same
+proof gave `ElabProg (letPrint "Some") letPrintCore` (issue w8-1) and the same for
+`"_"` (w8-2). After the change those programs are rejected; see the `#guard`s.
+
 Run with: `lake env lean docs/spec-review/Accepts.lean`
 -/
 open RustSpec RustSpec.Surface
@@ -21,7 +25,7 @@ def letPrintCore : Core.Program :=
 
 def G0 : Globals := ⟨[], [⟨"main", [], .unit⟩]⟩
 
-theorem letPrint_elab (x : String) (hx : x ≠ "self") : ElabProg (letPrint x) letPrintCore := by
+theorem letPrint_elab (x : String) (hx : x ∉ notVariables) : ElabProg (letPrint x) letPrintCore := by
   refine ⟨⟨G0, rfl, rfl, ?_, ?_, rfl, ⟨_, rfl, rfl, rfl⟩⟩⟩
   · intro i d c hd; simp [G0] at hd
   · refine .cons ?_ .nil
@@ -36,13 +40,14 @@ theorem letPrint_wt : Core.WTProgram letPrintCore := by
     exact ⟨⟨_, .letE rfl (.int rfl) (.seq (.print (.copy rfl rfl .nil rfl) (.inr ⟨_, rfl⟩)) .unit)⟩⟩
   · intro sid d b hd; simp [letPrintCore] at hd
 
-/-- `let Some = 1; println!("{}", Some);` -- rustc: error[E0530]. -/
-theorem some_accepted : ElabProg (letPrint "Some") letPrintCore := letPrint_elab _ (by decide)
-/-- `let Ok = 1; ...`, `let Err = 1; ...`, `let None = 1; ...` likewise. -/
-theorem ok_accepted : ElabProg (letPrint "Ok") letPrintCore := letPrint_elab _ (by decide)
-theorem none_accepted : ElabProg (letPrint "None") letPrintCore := letPrint_elab _ (by decide)
-/-- `_` is accepted as a variable name too: `let _ = 1; println!("{}", _);` is not Rust. -/
-theorem underscore_accepted : ElabProg (letPrint "_") letPrintCore := letPrint_elab _ (by decide)
+/-- A name rustc accepts as a variable is still accepted. -/
+theorem plain_accepted : ElabProg (letPrint "Box") letPrintCore := letPrint_elab _ (by decide)
+
+-- Since spec change 1: `let Some = 1; println!("{}", Some);` (rustc: E0530) and the same
+-- with `Ok`, `Err`, `None`, `_` are rejected by the real elaborator (= the rules, by
+-- `Theorems.elabCorrect`).
+#guard ["Some", "None", "Ok", "Err", "_", "self"].all fun x => (elaborate (letPrint x)).isNone
+#guard (elaborate (letPrint "Box")).isSome
 
 /-- The statement form without `;` is accepted for any expression of type `()`,
 here `println!("{}", 1) println!("{}", 2)`, which has no Rust spelling. -/
