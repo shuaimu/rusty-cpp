@@ -454,7 +454,40 @@ theorem exec_unitTo {H : Handlers} {ff : Frame} (h : ff.env dst = .absent) :
     Flat.exec H (unitTo dst) ff tr = .ok ((), { ff with env := ff.env.set dst (.live .unit) }) tr := by
   rw [unitTo, exec_letS]; simp only [Flat.rvalue, Flat.operand, pure_apply, h]
 
+theorem exec_unitTo' {H : Handlers} {ρ : Env} {fl : Nat → Bool} (h : ρ dst = .absent) :
+    Flat.exec H (unitTo dst) ⟨ρ, fl⟩ tr = .ok ((), ⟨ρ.set dst (.live .unit), fl⟩) tr :=
+  exec_unitTo (ff := ⟨ρ, fl⟩) h
+
 theorem clean_unit : Clean (.live .unit) := fun _ h => by cases h; rfl
+
+theorem get_bind_apply (f : σ → M σ β) (s : σ) (tr : Trace) :
+    (M.get >>= f) s tr = f s s tr := rfl
+
+/-- After the condition of an `if` (in `k`, moved out) and one branch. -/
+theorem post_branch {fd0 ff0 fd1 ff1 fd2 ff2 : Frame}
+    (hpc : PostE N fd0 ff0 k (k + 1) k1 cv fd1 ff1)
+    (hb : PostE N fd1 { ff1 with env := ff1.env.set k .moved } dst j j' r fd2 ff2)
+    (hN : N ≤ dst) (hk : dst < k) (h1 : k + 1 ≤ k1) (hj : k1 ≤ j) (hK : j' ≤ K) :
+    PostE N fd0 ff0 dst k K r fd2 ff2 where
+  agree := hb.agree
+  absent y h := hb.absent y (hpc.absent y h)
+  hdst := hb.hdst
+  clean y h1' h2' := by
+    by_cases hy : y < j
+    · rw [hb.frame y (by omega) hy (by omega)]; dsimp only
+      by_cases hyk : y = k
+      · subst hyk; rw [set_eq]; exact clean_moved
+      · rw [set_ne hyk]
+        by_cases hy1 : y < k1
+        · exact hpc.clean y (by omega) hy1
+        · rw [hpc.fresh y (by omega)]; exact clean_absent
+    · by_cases hy' : y < j'
+      · exact hb.clean y (by omega) hy'
+      · rw [hb.fresh y (by omega)]; exact clean_absent
+  fresh y h := hb.fresh y (by omega)
+  frame y h1' h2' h3' := by
+    rw [hb.frame y h1' (by omega) h3']; dsimp only
+    rw [set_ne (by omega)]; exact hpc.frame y h1' (by omega) (by omega)
 
 /-! ## The cases of the simulation -/
 
@@ -721,7 +754,472 @@ theorem simE_call (f : Nat) (as : Drops.Args) (hH : HAgree HD HF) (ih : SimA N H
   | timeout tr2 => rfl
   | stuck => exact absurd hr hc
 
+theorem simE_ite (c t e : Drops.Expr) (ihc : SimE N HD HF c) (iht : SimE N HD HF t)
+    (ihe : SimE N HD HF e) : SimE N HD HF (.ite c t e) := by
+  intro dst k fd ff tr hs hN hk hag hdst hfresh hns
+  have hsc : slotBound c ≤ N := Nat.le_trans (Nat.le_max_left _ _) hs
+  have hst : slotBound t ≤ N :=
+    Nat.le_trans (Nat.le_trans (Nat.le_max_left _ _) (Nat.le_max_right _ _)) hs
+  have hse : slotBound e ≤ N :=
+    Nat.le_trans (Nat.le_trans (Nat.le_max_right _ _) (Nat.le_max_right _ _)) hs
+  rw [show size (.ite c t e) = size c + size t + size e + 1 from rfl]
+  rw [Drops.eval] at hns ⊢
+  rw [expr, Flat.exec]
+  refine rel_bind hns (ihc k (k + 1) fd ff tr hsc (by omega) (by omega) hag
+    (hfresh k (Nat.le_refl _)) (fun y hy => hfresh y (by omega))) ?_
+  intro cv _ fd1 ff1 tr1 hpc hns1
+  have hv : ff1.env k = .live cv := hpc.hdst
+  rw [Flat.exec]
+  simp only [bind_apply, onEnv_apply, Flat.operand, takeSlot_live hv]
+  have hag' : Agree N fd1 { ff1 with env := ff1.env.set k .moved } := agree_setF N hpc.agree (by omega)
+  have hd' : (ff1.env.set k .moved) dst = .absent := by
+    rw [set_ne (by omega), hpc.frame dst hN (by omega) (by omega)]; exact hdst
+  have hf' : ∀ y, k + 1 + size c ≤ y → (ff1.env.set k .moved) y = .absent := fun y hy => by
+    rw [set_ne (by omega)]; exact hpc.fresh y hy
+  cases cv with
+  | bool b =>
+    cases b with
+    | true =>
+      exact rel_mono (iht dst (k + 1 + size c) fd1 _ tr1 hst hN (by omega) hag' hd' hf' hns1)
+        fun _ _ _ _ hb => post_branch N hpc hb hN hk (by omega) (Nat.le_refl _) (by omega)
+    | false =>
+      exact rel_mono (ihe dst (k + 1 + size c + size t) fd1 _ tr1 hse hN (by omega) hag' hd'
+        (fun y hy => hf' y (by omega)) hns1)
+        fun _ _ _ _ hb => post_branch N hpc hb hN hk (by omega) (by omega) (by omega)
+  | _ => exact absurd rfl hns1
+
+theorem simE_letE (x : Nat) (i b : Drops.Expr) (ihi : SimE N HD HF i) (ihb : SimE N HD HF b) :
+    SimE N HD HF (.letE x i b) := by
+  intro dst k fd ff tr hs hN hk hag hdst hfresh hns
+  have hx : x < N := Nat.lt_of_succ_le (Nat.le_trans (Nat.le_max_left _ _) hs)
+  have hsi : slotBound i ≤ N :=
+    Nat.le_trans (Nat.le_trans (Nat.le_max_left _ _) (Nat.le_max_right _ _)) hs
+  have hsb : slotBound b ≤ N :=
+    Nat.le_trans (Nat.le_trans (Nat.le_max_right _ _) (Nat.le_max_right _ _)) hs
+  rw [show size (.letE x i b) = size i + size b + 1 from rfl]
+  rw [Drops.eval] at hns ⊢
+  rw [expr, Flat.exec]
+  refine rel_bind hns (ihi k (k + 1) fd ff tr hsi (by omega) (by omega) hag
+    (hfresh k (Nat.le_refl _)) (fun y hy => hfresh y (by omega))) ?_
+  intro v _ fd1 ff1 tr1 hpi hns1
+  have hv : ff1.env k = .live v := hpi.hdst
+  -- `let x = init`: declare `x` on both sides
+  have hxk : (ff1.env.set k .moved) x = fd1.env x := by
+    rw [set_ne (by omega)]; exact hpi.agree.2 x hx
+  obtain ⟨hxa, hD, hF⟩ := declare_agree hxk (onEnv_ns (bind_ns hns1))
+  have hD' : onEnv (Core.declare x v) fd1 tr1 =
+      .ok ((), { fd1 with env := fd1.env.set x (.live v) }) tr1 := by rw [onEnv_apply, hD]
+  rw [bind_ok hD'] at hns1 ⊢
+  rw [Flat.exec]
+  have hF' : Flat.exec HF (.letS x (.use (.move k))) ff1 tr1 =
+      .ok ((), { ff1 with env := (ff1.env.set k .moved).set x (.live v) }) tr1 := by
+    rw [exec_letS]; simp only [Flat.rvalue, Flat.operand, takeSlot_live hv]
+    rw [hxk, hxa]
+  rw [bind_ok hF', Flat.exec]
+  -- the body
+  have hag2 : Agree N { fd1 with env := fd1.env.set x (.live v) }
+      { ff1 with env := (ff1.env.set k .moved).set x (.live v) } :=
+    ⟨hpi.agree.1, fun y hy => by
+      dsimp only
+      by_cases hyx : y = x
+      · subst hyx; rw [set_eq, set_eq]
+      · rw [set_ne hyx, set_ne hyx, set_ne (by omega)]; exact hpi.agree.2 y hy⟩
+  have hd2 : ((ff1.env.set k .moved).set x (.live v)) dst = .absent := by
+    rw [set_ne (by omega), set_ne (by omega), hpi.frame dst hN (by omega) (by omega)]; exact hdst
+  refine rel_bind hns1 (ihb dst (k + 1 + size i) _ _ tr1 hsb hN (by omega) hag2 hd2
+    (fun y hy => by dsimp only; rw [set_ne (by omega), set_ne (by omega)]; exact hpi.fresh y hy)) ?_
+  intro r _ fd3 ff3 tr3 hpb hns3
+  -- the end of the scope of `x`
+  obtain ⟨hD3, hF3⟩ := endClean_agree (hpb.agree.2 x hx) (onEnv_ns (bind_ns hns3))
+  have hD3' : onEnv (Drops.endClean x) fd3 tr3 =
+      .ok ((), { fd3 with env := fd3.env.set x .absent }) tr3 := by rw [onEnv_apply, hD3]
+  rw [bind_ok hD3', Flat.exec, onEnv_apply, hF3]
+  refine ⟨rfl, agree_set N hpb.agree, fun y h => ?_, ?_, fun y h1 h2 => ?_,
+    fun y h => ?_, fun y h1 h2 h3 => ?_⟩
+  · dsimp only
+    by_cases hyx : y = x
+    · subst hyx; exact set_eq
+    · rw [set_ne hyx]; apply hpb.absent; dsimp only; rw [set_ne hyx]; exact hpi.absent y h
+  · dsimp only; rw [set_ne (by omega)]; exact hpb.hdst
+  · dsimp only; rw [set_ne (by omega)]
+    by_cases hy : y < k + 1 + size i
+    · rw [hpb.frame y (by omega) hy (by omega)]; dsimp only
+      rw [set_ne (by omega)]
+      by_cases hyk : y = k
+      · subst hyk; rw [set_eq]; exact clean_moved
+      · rw [set_ne hyk]; exact hpi.clean y (by omega) hy
+    · exact hpb.clean y (by omega) (by omega)
+  · dsimp only; rw [set_ne (by omega)]; exact hpb.fresh y (by omega)
+  · dsimp only
+    rw [set_ne (by omega), hpb.frame y h1 (by omega) h3]; dsimp only
+    rw [set_ne (by omega), set_ne (by omega)]; exact hpi.frame y h1 (by omega) (by omega)
+
+theorem simE_store (p : Place) (e : Drops.Expr) (ih : SimE N HD HF e) :
+    SimE N HD HF (.store p e) := by
+  intro dst k fd ff tr hs hN hk hag hdst hfresh hns
+  have hx : p.slot < N := Nat.lt_of_succ_le (Nat.le_trans (Nat.le_max_left _ _) hs)
+  have hse : slotBound e ≤ N := Nat.le_trans (Nat.le_max_right _ _) hs
+  rw [show size (.store p e) = size e + 1 from rfl]
+  rw [Drops.eval] at hns ⊢
+  rw [expr, Flat.exec]
+  refine rel_bind hns (ih k (k + 1) fd ff tr hse (by omega) (by omega) hag
+    (hfresh k (Nat.le_refl _)) (fun y hy => hfresh y (by omega))) ?_
+  intro v _ fd1 ff1 tr1 hp hns1
+  have hv : ff1.env k = .live v := hp.hdst
+  have hxk : (ff1.env.set k .moved) p.slot = fd1.env p.slot := by
+    rw [set_ne (by omega)]; exact hp.agree.2 _ hx
+  obtain ⟨s', hne, hD, hF⟩ := storeAt_agree hxk (onEnv_ns (bind_ns hns1))
+  have hD' : onEnv (Drops.storeAt p v) fd1 tr1 =
+      .ok ((), { fd1 with env := fd1.env.set p.slot s' }) tr1 := by rw [onEnv_apply, hD]
+  rw [bind_ok hD', Flat.exec]
+  have hF' : Flat.exec HF (.store p (.move k)) ff1 tr1 =
+      .ok ((), { ff1 with env := (ff1.env.set k .moved).set p.slot s' }) tr1 := by
+    rw [Flat.exec]; simp only [onEnv_apply, bind_apply, Flat.operand, takeSlot_live hv, hF]
+  have hd : ((ff1.env.set k .moved).set p.slot s') dst = .absent := by
+    rw [set_ne (by omega), set_ne (by omega), hp.frame dst hN (by omega) (by omega)]; exact hdst
+  rw [bind_ok hF', exec_unitTo hd]
+  refine ⟨rfl, post_final N (ρ := (ff1.env.set k .moved).set p.slot s') ?_ (fun y h => ?_)
+    (fun _ _ => rfl) (fun y h1 h2 => ?_) (fun y h => ?_) (fun y h1 h2 h3 => ?_) hN hk (by omega)⟩
+  · exact ⟨hp.agree.1, fun y hy => by
+      dsimp only
+      by_cases hyx : y = p.slot
+      · subst hyx; rw [set_eq, set_eq]
+      · rw [set_ne hyx, set_ne hyx, set_ne (by omega)]; exact hp.agree.2 y hy⟩
+  · dsimp only
+    by_cases hyx : y = p.slot
+    · subst hyx; exact absurd (hp.absent _ h) hne
+    · rw [set_ne hyx]; exact hp.absent y h
+  · rw [set_ne (by omega)]
+    by_cases hyk : y = k
+    · subst hyk; rw [set_eq]; exact clean_moved
+    · rw [set_ne hyk]; exact hp.clean y (by omega) (by omega)
+  · rw [set_ne (by omega), set_ne (by omega)]; exact hp.fresh y (by omega)
+  · rw [set_ne (by omega), set_ne (by omega)]; exact hp.frame y h1 (by omega) (by omega)
+
+theorem simE_drop (p : Place) (hH : HAgree HD HF) : SimE N HD HF (.drop p) := by
+  intro dst k fd ff tr hs hN hk hag hdst hfresh hns
+  have hx : p.slot < N := Nat.lt_of_succ_le hs
+  rw [show size (.drop p) = 0 from rfl]
+  rw [Drops.eval] at hns ⊢
+  rw [expr, Flat.exec, Flat.exec]
+  obtain ⟨s', w, hne, hD, hF⟩ :=
+    dropAt_agree (H' := HF) (hag.2 _ hx) (onEnv_ns (bind_ns hns))
+  have hw : HD.drop w tr ≠ .stuck := by
+    intro h; apply hns; rw [bind_apply, onEnv_apply, hD, lift_apply, h]
+  rw [bind_apply, bind_apply, onEnv_apply, onEnv_apply, hD, hF, lift_apply, lift_apply,
+    hH.2 w tr hw]
+  cases hr : HD.drop w tr with
+  | ok u tr' =>
+    have hd : (ff.env.set p.slot s') dst = .absent := by rw [set_ne (by omega)]; exact hdst
+    dsimp only
+    rw [exec_unitTo hd]
+    refine ⟨rfl, post_final N (ρ := ff.env.set p.slot s') ?_ (fun y h => ?_)
+      (fun _ _ => rfl) (fun y h1 h2 => by omega) (fun y h => ?_) (fun y h1 h2 h3 => ?_) hN hk
+      (by omega)⟩
+    · exact agree_set N hag
+    · dsimp only
+      by_cases hyx : y = p.slot
+      · subst hyx; exact absurd h hne
+      · rw [set_ne hyx]; exact h
+    · rw [set_ne (by omega)]; exact hfresh y (by omega)
+    · rw [set_ne (by omega)]
+  | panic tr' => rfl
+  | timeout tr' => rfl
+  | stuck => exact absurd hr hw
+
+theorem simE_discard (e : Drops.Expr) (hH : HAgree HD HF) (ih : SimE N HD HF e) :
+    SimE N HD HF (.discard e) := by
+  intro dst k fd ff tr hs hN hk hag hdst hfresh hns
+  rw [show size (.discard e) = size e + 1 from rfl]
+  rw [Drops.eval] at hns ⊢
+  rw [expr, Flat.exec]
+  refine rel_bind hns (ih k (k + 1) fd ff tr hs (by omega) (by omega) hag
+    (hfresh k (Nat.le_refl _)) (fun y hy => hfresh y (by omega))) ?_
+  intro v _ fd1 ff1 tr1 hp hns1
+  have hv : ff1.env k = .live v := hp.hdst
+  have hw : HD.drop v tr1 ≠ .stuck := by
+    intro h; apply hns1; rw [bind_apply, lift_apply, h]
+  rw [Flat.exec, Flat.exec, bind_apply, bind_apply, lift_apply, onEnv_apply]
+  simp only [Drops.dropAt, bind_apply, get_apply, hv, put_apply, lift_apply, hH.2 v tr1 hw]
+  cases hr : HD.drop v tr1 with
+  | ok u tr' =>
+    have hd : (ff1.env.set k .moved) dst = .absent := by
+      rw [set_ne (by omega), hp.frame dst hN (by omega) (by omega)]; exact hdst
+    dsimp only
+    rw [exec_unitTo hd]
+    refine ⟨rfl, post_final N (ρ := ff1.env.set k .moved) (agree_setF N hp.agree (by omega))
+      hp.absent (fun _ _ => rfl) (fun y h1 h2 => ?_) (fun y h => ?_) (fun y h1 h2 h3 => ?_)
+      hN hk (by omega)⟩
+    · by_cases hyk : y = k
+      · subst hyk; rw [set_eq]; exact clean_moved
+      · rw [set_ne hyk]; exact hp.clean y (by omega) (by omega)
+    · rw [set_ne (by omega)]; exact hp.fresh y (by omega)
+    · rw [set_ne (by omega)]; exact hp.frame y h1 (by omega) (by omega)
+  | panic tr' => rfl
+  | timeout tr' => rfl
+  | stuck => exact absurd hr hw
+
+theorem simE_setFlag (x : Nat) (b : Bool) : SimE N HD HF (.setFlag x b) := by
+  intro dst k fd ff tr hs hN hk hag hdst hfresh hns
+  rw [show size (.setFlag x b) = 0 from rfl]
+  rw [Drops.eval]
+  rw [expr, Flat.exec, Flat.exec]
+  simp only [Drops.setFlag, bind_apply, get_apply, put_apply, pure_apply]
+  rw [exec_unitTo' hdst]
+  refine ⟨rfl, ⟨⟨?_, fun y hy => ?_⟩, fun _ h => h, set_eq, fun y h1 h2 => by omega,
+    fun y h => ?_, fun y h1 h2 h3 => ?_⟩⟩
+  · dsimp only; rw [hag.1]
+  · dsimp only; rw [set_ne (by omega)]; exact hag.2 y hy
+  · dsimp only; rw [set_ne (by omega)]; exact hfresh y (by omega)
+  · dsimp only; rw [set_ne h3]
+
+theorem simE_ifFlag (x : Nat) (e : Drops.Expr) (ih : SimE N HD HF e) :
+    SimE N HD HF (.ifFlag x e) := by
+  intro dst k fd ff tr hs hN hk hag hdst hfresh hns
+  rw [show size (.ifFlag x e) = size e + 1 from rfl]
+  rw [Drops.eval] at hns ⊢
+  rw [get_bind_apply] at hns ⊢
+  rw [expr, Flat.exec]
+  have hfl : ff.flags x = fd.flags x := by rw [hag.1]
+  cases hf : fd.flags x with
+  | true =>
+    have hF : Flat.exec HF (.ifFlag x (expr e k (k + 1))) ff tr = Flat.exec HF (expr e k (k + 1)) ff tr := by
+      rw [Flat.exec, get_bind_apply, hfl, hf]; rfl
+    rw [hf] at hns
+    rw [ite_eq_left rfl] at hns ⊢
+    rw [bind_apply (Flat.exec HF _), hF, ← bind_apply]
+    refine rel_bind hns (ih k (k + 1) fd ff tr hs (by omega) (by omega) hag
+      (hfresh k (Nat.le_refl _)) (fun y hy => hfresh y (by omega))) ?_
+    intro v _ fd1 ff1 tr1 hp hns1
+    rcases expectUnit_cases v with ⟨rfl, hu⟩ | hu
+    · rw [bind_ok (hu _ _ _)]
+      have hd : ff1.env dst = .absent := by
+        rw [hp.frame dst hN (by omega) (by omega)]; exact hdst
+      rw [exec_unitTo hd]
+      refine ⟨rfl, post_final N (ρ := ff1.env) hp.agree hp.absent (fun _ _ => rfl)
+        (fun y h1 h2 => ?_) (fun y h => hp.fresh y (by omega))
+        (fun y h1 h2 h3 => hp.frame y h1 (by omega) (by omega)) hN hk (by omega)⟩
+      by_cases hyk : y = k
+      · subst hyk; rw [hp.hdst]; exact clean_unit
+      · exact hp.clean y (by omega) (by omega)
+    · exact absurd (bind_stuck (hu _ _ _)) hns1
+  | false =>
+    have hF : Flat.exec HF (.ifFlag x (expr e k (k + 1))) ff tr = .ok ((), ff) tr := by
+      rw [Flat.exec, get_bind_apply, hfl, hf]; rfl
+    rw [ite_eq_right Bool.false_ne_true, bind_ok hF, exec_unitTo hdst]
+    refine ⟨rfl, post_final N (ρ := ff.env) hag (fun _ h => h) (fun _ _ => rfl)
+      (fun y h1 h2 => by rw [hfresh y h1]; exact clean_absent) (fun y h => hfresh y (by omega))
+      (fun _ _ _ _ => rfl) hN hk (by omega)⟩
+
+theorem simE_print (e : Drops.Expr) (ih : SimE N HD HF e) : SimE N HD HF (.print e) := by
+  intro dst k fd ff tr hs hN hk hag hdst hfresh hns
+  rw [show size (.print e) = size e + 1 from rfl]
+  rw [Drops.eval] at hns ⊢
+  rw [expr, Flat.exec]
+  refine rel_bind hns (ih k (k + 1) fd ff tr hs (by omega) (by omega) hag
+    (hfresh k (Nat.le_refl _)) (fun y hy => hfresh y (by omega))) ?_
+  intro v _ fd1 ff1 tr1 hp hns1
+  have hv : ff1.env k = .live v := hp.hdst
+  rcases printVal_cases v with ⟨ev, hpv⟩ | hpv
+  · rw [bind_ok (hpv _ _ _), Flat.exec, Flat.exec]
+    rw [bind_apply, bind_apply, onEnv_apply]
+    simp only [Flat.operand, takeSlot_live hv, hpv]
+    have hd : (ff1.env.set k .moved) dst = .absent := by
+      rw [set_ne (by omega), hp.frame dst hN (by omega) (by omega)]; exact hdst
+    rw [exec_unitTo hd]
+    refine ⟨rfl, post_final N (ρ := ff1.env.set k .moved) (agree_setF N hp.agree (by omega))
+      hp.absent (fun _ _ => rfl) (fun y h1 h2 => ?_) (fun y h => ?_) (fun y h1 h2 h3 => ?_)
+      hN hk (by omega)⟩
+    · by_cases hyk : y = k
+      · subst hyk; rw [set_eq]; exact clean_moved
+      · rw [set_ne hyk]; exact hp.clean y (by omega) (by omega)
+    · rw [set_ne (by omega)]; exact hp.fresh y (by omega)
+    · rw [set_ne (by omega)]; exact hp.frame y h1 (by omega) (by omega)
+  · exact absurd (bind_stuck (hpv _ _ _)) hns1
+
 end cases
 
+/-! ## The whole simulation, by recursion on the expression -/
+
+theorem sim_expr {HD HF : Handlers} (hH : HAgree HD HF) (e : Drops.Expr) : SimE N HD HF e :=
+  Drops.Expr.rec (motive_1 := SimE N HD HF) (motive_2 := SimA N HD HF)
+    (fun t i => simE_leaf (.int t i) (fun _ _ => rfl) (fun _ _ => rfl) rfl (fun _ => trivial))
+    (fun b => simE_leaf (.bool b) (fun _ _ => rfl) (fun _ _ => rfl) rfl (fun _ => trivial))
+    (simE_leaf .unit (fun _ _ => rfl) (fun _ _ => rfl) rfl (fun _ => trivial))
+    (fun p => simE_leaf (.copy p) (fun _ _ => rfl) (fun _ _ => rfl) rfl (fun h => h))
+    (fun x => simE_leaf (.move x) (fun _ _ => rfl) (fun _ _ => rfl) rfl (fun h => h))
+    simE_un simE_bin simE_mkStruct simE_boxNew (fun f as ih => simE_call f as hH ih)
+    simE_ite simE_letE simE_seq simE_after simE_store (fun p => simE_drop p hH)
+    (fun e ih => simE_discard e hH ih) simE_setFlag simE_ifFlag simE_print
+    simA_nil simA_cons e
+
+/-! ## Functions -/
+
+theorem endParams_ok : ∀ (n : Nat) (ρ : Env) (tr : Trace), Drops.endParams n ρ tr ≠ .stuck →
+    (∃ ρ', Drops.endParams n ρ tr = .ok ((), ρ') tr) ∧ ∀ y, y < n → Clean (ρ y)
+  | 0, ρ, tr, _ => ⟨⟨ρ, rfl⟩, fun _ h => absurd h (Nat.not_lt_zero _)⟩
+  | n + 1, ρ, tr, hns => by
+    rw [Drops.endParams] at hns ⊢
+    have hc : Drops.endClean n ρ tr ≠ .stuck := bind_ns hns
+    obtain ⟨hD, _⟩ := endClean_agree (ρf := ρ) rfl hc
+    rw [bind_ok hD] at hns ⊢
+    obtain ⟨h1, h2⟩ := endParams_ok n _ tr hns
+    refine ⟨h1, fun y hy => ?_⟩
+    by_cases hyn : y = n
+    · subst hyn
+      simp only [Drops.endClean, bind_apply, get_apply] at hc
+      intro v hv
+      rw [hv] at hc
+      cases hd : v.needsDrop with
+      | true => simp [hd] at hc
+      | false => rfl
+    · have := h2 y (by omega); rwa [set_ne hyn] at this
+
+theorem allClean_ok : ∀ (n : Nat) (ρ : Env) (tr : Trace), (∀ y, y < n → Clean (ρ y)) →
+    Flat.allClean n ρ tr = .ok ((), ρ) tr
+  | 0, ρ, tr, _ => rfl
+  | n + 1, ρ, tr, h => by
+    rw [Flat.allClean, get_bind_apply]
+    have ih := allClean_ok n ρ tr (fun y hy => h y (by omega))
+    cases hn : ρ n with
+    | live v =>
+      have := h n (by omega) v hn
+      simp only [this]
+      exact ih
+    | moved => exact ih
+    | absent => exact ih
+
+theorem ofArgs_absent (h : vs.length ≤ y) : Env.ofArgs vs y = .absent := by
+  simp only [Env.ofArgs, List.getElem?_eq_none h]
+
+/-- One function body: the first layer applied to a fresh frame. -/
+theorem runFn_sim {HD HF : Handlers} (hH : HAgree HD HF) (d : Drops.FnDef) (vs : List Val)
+    (tr : Trace) (hns : Drops.runFn HD d vs tr ≠ .stuck) :
+    Flat.runFn HF (fn d) vs tr = Drops.runFn HD d vs tr := by
+  unfold Drops.runFn at hns ⊢
+  unfold Flat.runFn
+  by_cases hlen : vs.length = d.nparams
+  · rw [ite_eq_left hlen] at hns ⊢
+    rw [ite_eq_left (show vs.length = (fn d).nparams from hlen)]
+    simp only [fn]
+    have hN : d.nparams ≤ base d := Nat.le_max_left _ _
+    have hsb : slotBound d.body ≤ base d := Nat.le_max_right _ _
+    have hsim := sim_expr (base d) hH d.body (base d) (base d + 1) ⟨Env.ofArgs vs, fun _ => false⟩
+      ⟨Env.ofArgs vs, fun _ => false⟩ tr hsb (Nat.le_refl _) (Nat.lt_succ_self _)
+      ⟨rfl, fun _ _ => rfl⟩ (ofArgs_absent (by omega)) (fun y hy => ofArgs_absent (by omega))
+    simp only [M.runIn] at hns ⊢
+    rw [bind_apply] at hns
+    rw [bind_apply, bind_apply]
+    have hb : Drops.eval HD d.body ⟨Env.ofArgs vs, fun _ => false⟩ tr ≠ .stuck := by
+      intro h; rw [h] at hns; exact hns rfl
+    have hsim := hsim hb
+    revert hns hsim
+    cases Drops.eval HD d.body ⟨Env.ofArgs vs, fun _ => false⟩ tr with
+    | ok p tr1 =>
+      obtain ⟨r, fd1⟩ := p
+      cases Flat.exec HF (expr d.body (base d) (base d + 1)) ⟨Env.ofArgs vs, fun _ => false⟩ tr with
+      | ok q tr1' =>
+        obtain ⟨_, ff1⟩ := q
+        intro hns hsim
+        obtain ⟨rfl, hp⟩ := hsim
+        dsimp only at hns ⊢
+        rw [bind_apply, onEnv_apply] at hns ⊢
+        have hep : Drops.endParams d.nparams fd1.env tr1 ≠ .stuck := by
+          intro h; rw [h] at hns; exact hns rfl
+        obtain ⟨⟨ρ', hρ'⟩, hcl⟩ := endParams_ok _ _ _ hep
+        have hac := allClean_ok (base d + 1 + size d.body) (ff1.env.set (base d) .moved) tr1
+          (fun y hy => ?_)
+        · simp only [bind_apply, onEnv_apply, hρ', Flat.operand, takeSlot_live hp.hdst, pure_apply,
+            hac]
+        by_cases hyb : y = base d
+        · subst hyb; rw [set_eq]; exact clean_moved
+        · rw [set_ne hyb]
+          by_cases hlt : y < base d
+          · rw [hp.agree.2 y hlt]
+            by_cases hyp : y < d.nparams
+            · exact hcl y hyp
+            · rw [hp.absent y (ofArgs_absent (by omega))]; exact clean_absent
+          · exact hp.clean y (by omega) (by omega)
+      | _ => intro _ hsim; exact hsim.elim
+    | panic t =>
+      cases Flat.exec HF (expr d.body (base d) (base d + 1)) ⟨Env.ofArgs vs, fun _ => false⟩ tr <;>
+        intro _ hsim <;> first | exact hsim.elim | (subst hsim; rfl)
+    | timeout t =>
+      cases Flat.exec HF (expr d.body (base d) (base d + 1)) ⟨Env.ofArgs vs, fun _ => false⟩ tr <;>
+        intro _ hsim <;> first | exact hsim.elim | (subst hsim; rfl)
+    | stuck => intro hns; exact absurd rfl hns
+  · rw [ite_eq_right hlen] at hns; exact absurd rfl hns
+
+/-! ## Handlers, by induction on fuel -/
+
+theorem dropAll_agree {HD HF : Handlers}
+    (h : ∀ v tr, HD.drop v tr ≠ .stuck → HF.drop v tr = HD.drop v tr) :
+    ∀ (vs : List Val) tr, dropAll HD vs tr ≠ .stuck → dropAll HF vs tr = dropAll HD vs tr
+  | [], _, _ => rfl
+  | v :: vs, tr, hns => by
+    simp only [dropAll] at hns ⊢
+    have hv : HD.drop v tr ≠ .stuck := by intro h'; rw [h'] at hns; exact hns rfl
+    rw [h v tr hv]
+    cases hr : HD.drop v tr with
+    | ok _ tr' => rw [hr] at hns; exact dropAll_agree h vs tr' hns
+    | _ => rfl
+
+theorem join_map_map (o : Option (Option α)) (f : α → β) :
+    (o.map (Option.map f)).join = o.join.map f := by
+  cases o with
+  | none => rfl
+  | some o' => cases o' <;> rfl
+
+theorem handlers_agree (D : Drops.Program) :
+    ∀ n, HAgree (Drops.handlers D n) (Flat.handlers (flatten D) n)
+  | 0 => ⟨fun _ _ _ _ => rfl, fun _ _ _ => rfl⟩
+  | n + 1 => by
+    have ih := handlers_agree D n
+    refine ⟨fun f vs tr hns => ?_, fun v tr hns => ?_⟩
+    · simp only [Drops.handlers, Flat.handlers] at hns ⊢
+      rw [show (flatten D).fns = D.fns.map fn from rfl, List.getElem?_map]
+      cases hf : D.fns[f]? with
+      | none => rw [hf] at hns; exact absurd rfl hns
+      | some d =>
+        rw [hf] at hns
+        exact runFn_sim ih d vs tr hns
+    · simp only [Drops.handlers, Flat.handlers] at hns ⊢
+      rw [show (flatten D).dropImpls = D.dropImpls.map (Option.map fn) from rfl]
+      simp only [List.getElem?_map, join_map_map]
+      cases v with
+      | box w => exact ih.2 w tr hns
+      | struct sid fs =>
+        simp only [dropGlue] at hns ⊢
+        cases hd : (D.dropImpls[sid]?).join with
+        | none =>
+          rw [hd] at hns
+          exact dropAll_agree ih.2 fs tr hns
+        | some d =>
+          rw [hd] at hns
+          simp only [Option.map] at hns ⊢
+          have hr : Drops.runFn (Drops.handlers D n) d [.struct sid fs] tr ≠ .stuck := by
+            intro h; rw [h] at hns; exact hns rfl
+          rw [runFn_sim ih d _ tr hr]
+          cases hrun : Drops.runFn (Drops.handlers D n) d [.struct sid fs] tr with
+          | ok w tr' =>
+            rw [hrun] at hns
+            cases w with
+            | struct _ fs' => exact dropAll_agree ih.2 fs' tr' hns
+            | _ => rfl
+          | _ => rfl
+      | _ => rfl
+
 end FlattenProof
+
+namespace Theorems
+
+theorem flatCorrect : Statements.FlatCorrect flatten := by
+  intro D n hns
+  unfold Drops.run at hns ⊢
+  unfold Flat.run
+  have hc : (Drops.handlers D n).call D.main [] [] ≠ .stuck := by
+    intro h; rw [h] at hns; exact hns rfl
+  rw [show (flatten D).main = D.main from rfl, (FlattenProof.handlers_agree D n).1 D.main [] [] hc]
+
+end Theorems
 end RustSpec
