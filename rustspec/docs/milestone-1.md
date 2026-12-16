@@ -57,6 +57,7 @@ or a box (partial moves), places inside temporaries (`f().x`), recursive structs
 | Elaboration, checker, safety, both lowerings, whole compiler | **Proved**: the statements in `RustSpec/Spec/Statements.lean` |
 | The spec matches real Rust | **Tested** against rustc; cannot be proved |
 | Parser | **Tested**: print and reparse, and against rustc |
+| Running out of stack | **Not modelled**: the interpreters recurse as deep as the fuel allows, while a real binary may abort with a stack overflow (also exit status 134). The test harness must count this separately from a panic |
 | Lean's kernel and compiler, rustc as the reference | **Trusted** |
 
 ## Changing the spec
@@ -100,7 +101,7 @@ phase), 3 out of fuel, 4 stuck. `rustspec dump --level L FILE.rs` prints a level
 | W6 | Flattening | `Impl/Flatten`, `Proofs/Flatten` | `Theorems.flatCorrect` |
 | W7 | Testing against rustc | `difftest/` | see below |
 | W8 | Independent review of the spec | `docs/spec-review.md` | every rule compared with the Rust Reference and with rustc runs; issues filed with counterexamples |
-| C | Integration (coordinator) | `Compile`, `Theorems`, gate | `Theorems.compilerCorrect`; the gate passes |
+| C | Integration (coordinator) | `Compile`, gate | `Theorems.compilerCorrect`, `Theorems.compilerComplete`; the gate passes |
 
 W1 to W8 only depend on `RustSpec/Spec/`, so they run at the same time.
 

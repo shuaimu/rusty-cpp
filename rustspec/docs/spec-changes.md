@@ -17,3 +17,26 @@ This only rejects more programs.
 
 Redone: the same three tests in `Impl/Elab.lean`. `Proofs/Elab.lean` and all other
 proofs rebuilt without change.
+
+## 2. The leak check, statements without `;`, and a compiler that rejects everything (2026-12-16, found by W8)
+
+- **Leak check (w8-3).** `Flat.FnDef.slots` was filled in by the flattener and bounded the
+  leak check at the end of a function. Counterexample, run by the coordinator: a body that
+  never drops a box gives `stuck` with `slots := 2` but `done` with `slots := 0`, so
+  `FlatCorrect` could hold for a flattener that loses drops. Decision: the field is gone;
+  `FnDef.bound` computes the number from the body. (W6's flattener had filled it in
+  correctly.)
+- **Statements without `;` (w8-5).** The rules allowed any `()` expression to stand without
+  `;`, such as `println!("{}", 1) println!("{}", 2)`, which is not Rust. Decision: only `if`
+  and blocks (`SExpr.isBlockLike`).
+- **Completeness (w8-6).** `CompilerCorrect` holds for `fun _ => none`. Decision: a ninth
+  statement, `CompilerComplete`: every program that has a meaning and is well formed is
+  accepted.
+- **Stack overflow (w8-4).** Very deep recursion aborts a real binary with the same exit
+  status as a panic. Not a rule; documented in milestone-1.md, and the test harness has to
+  tell the two apart.
+
+Not changed: no level objects if `main` returns a value that needs dropping. `WTProgram`
+requires `main` to return `()`, so this cannot happen in an accepted program.
+
+Redone: one test and two proof steps in the elaborator; W6's leak-check step.

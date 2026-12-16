@@ -245,12 +245,14 @@ def elabB (G : Globals) (Δ : Locals) (exp : Option Ty) : SBlock → Option (Cor
       | none => none
     | none => none
   | .stmt false s rest =>
-    match elabE G Δ (some .unit) s with
-    | some (c, .unit) =>
-      match elabB G Δ exp rest with
-      | some (cr, T) => some (.seq c cr, T)
-      | none => none
-    | _ => none
+    if s.isBlockLike = true then
+      match elabE G Δ (some .unit) s with
+      | some (c, .unit) =>
+        match elabB G Δ exp rest with
+        | some (cr, T) => some (.seq c cr, T)
+        | none => none
+      | _ => none
+    else none
   | .letS m x none s rest =>
     if x ∉ notVariables then
       match elabE G Δ none s with

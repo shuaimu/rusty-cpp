@@ -199,8 +199,8 @@ inductive ElabB (G : Globals) : Locals → Option Ty → SBlock → Core.Expr �
   | tail : ElabE G Δ exp s c T → ElabB G Δ exp (.tail s) c T
   | stmt : ElabE G Δ none s c A → ElabB G Δ exp rest cr T →
       ElabB G Δ exp (.stmt true s rest) (.seq c cr) T
-  /-- A statement without `;` must have type `()`. -/
-  | stmtNoSemi : ElabE G Δ (some .unit) s c .unit → ElabB G Δ exp rest cr T →
+  /-- Only an `if` or a block may stand without `;`, and its type must be `()`. -/
+  | stmtNoSemi : s.isBlockLike = true → ElabE G Δ (some .unit) s c .unit → ElabB G Δ exp rest cr T →
       ElabB G Δ exp (.stmt false s rest) (.seq c cr) T
   | letS : x ∉ notVariables → ElabE G Δ none s c A → ElabB G (Δ.push x A m) exp rest cr T →
       ElabB G Δ exp (.letS m x none s rest) (.letE Δ.length A c cr) T
