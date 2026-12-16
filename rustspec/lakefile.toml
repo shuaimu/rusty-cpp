@@ -1,0 +1,5 @@
+name = "rustspec"
+defaultTargets = ["RustSpec"]
+
+[[lean_lib]]
+name = "RustSpec"

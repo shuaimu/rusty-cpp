@@ -1,0 +1,50 @@
+import RustSpec.Spec.Elab
+import RustSpec.Spec.Typing
+import RustSpec.Spec.Flat
+/-!
+# What milestone 1 proves
+
+SPEC FILE. Frozen: see docs/milestone-1.md, "Changing the spec".
+
+Each statement takes the compiler pass as a parameter, so it cannot depend on how
+the pass works. `RustSpec/Theorems.lean` proves each one for the real pass.
+-/
+namespace RustSpec.Statements
+open RustSpec
+
+/-- The elaborator accepts exactly the programs the rules allow, and gives
+exactly the Core program they allow. (So the rules allow at most one.) -/
+def ElabCorrect (elaborate : Surface.SProgram → Option Core.Program) : Prop :=
+  ∀ s P, elaborate s = some P ↔ Surface.ElabProg s P
+
+/-- The checker accepts only well-formed programs. -/
+def CheckSound (check : Core.Program → Bool) : Prop :=
+  ∀ P, check P = true → Core.WTProgram P
+
+/-- The checker is not needlessly strict. -/
+def CheckComplete (check : Core.Program → Bool) : Prop :=
+  ∀ P, Core.WTProgram P → check P = true
+
+/-- A well-formed program never has undefined behaviour. -/
+def Safety : Prop := ∀ P, Core.WTProgram P → ∀ n, Core.run n P ≠ .stuck
+
+/-- More fuel does not change a finished run. -/
+def FuelMono : Prop := ∀ P n, (∀ tr, Core.run n P ≠ .timeout tr) → Core.run n P ≠ .stuck →
+  Core.run (n + 1) P = Core.run n P
+
+/-- Writing the drops out keeps the behaviour, step for step. -/
+def DropsCorrect (lower : Core.Program → Drops.Program) : Prop :=
+  ∀ P n, Core.run n P ≠ .stuck → Drops.run n (lower P) = Core.run n P
+
+/-- So does flattening. -/
+def FlatCorrect (flatten : Drops.Program → Flat.Program) : Prop :=
+  ∀ D n, Drops.run n D ≠ .stuck → Flat.run n (flatten D) = Drops.run n D
+
+/-- The whole compiler, from syntax tree to Flat: if it accepts a program, then
+the rules give that program one meaning, and the output behaves exactly like it,
+without undefined behaviour. -/
+def CompilerCorrect (compile : Surface.SProgram → Option Flat.Program) : Prop :=
+  ∀ s F, compile s = some F → ∃ P, Surface.ElabProg s P ∧ (∀ Q, Surface.ElabProg s Q → Q = P) ∧
+    ∀ n, Flat.run n F = Core.run n P ∧ Core.run n P ≠ .stuck
+
+end RustSpec.Statements
