@@ -154,6 +154,8 @@ def exprCases : List (String × String) := [
   ("true && false", "(true && false)"),
   ("()", "()"),
   ("i32 + u8", "(i32 + u8)"),
+  ("Box + Box(Box) + Box.Box", "((Box + Box(Box)) + (Box.Box))"),
+  ("Box::new(Box)", "Box::new(Box)"),
   ("println", "println"),
   ("println(1)", "println(1)"),
   ("a /* c */ + /* d /* nested */ */ b // e", "(a + b)"),
@@ -350,7 +352,7 @@ def rejectCases : List (String × String) := [
   (wrapMain "let b: Box<i32,> = Box::new(1);", "expected `>`"),
   (wrapMain "let b: Box<<i32>> = 1;", "expected `<`"),
   (wrapMain "let b: Box = 1;", "expected `<`"),
-  (wrapMain "let x = Box;", "Box::new"),
+  (wrapMain "let x = Box::;", "only `Box::new`"),
   (wrapMain "let x = Box::from(1);", "only `Box::new`"),
   (wrapMain "let x = Box::<i32>::new(1);", "only `Box::new`"),
   (wrapMain "let x = Box::new::<i32>(1);", "generics"),
@@ -586,9 +588,9 @@ def nameRejects : List String :=
 is a type in Rust is not used as a type). -/
 def nameAccepts : List String :=
   ["x", "_x", "x_", "__", "r", "raw", "safe", "u8", "i32", "Drop", "Some", "println", "new",
-   "selfie", "trueish", "r_x", "fn_"].flatMap fun k =>
+   "selfie", "trueish", "r_x", "fn_", "Box"].flatMap fun k =>
     (namePositions k).filterMap fun (kind, p) =>
-      if kind == 't' && ["u8", "i32", "Drop"].contains k then none else some p
+      if kind == 't' && ["u8", "i32", "Drop", "Box"].contains k then none else some p
 
 /-! ## Random trees for the round trip
 
@@ -602,10 +604,10 @@ def chance (pct : Nat) : G Bool := return (← rnd 100) < pct
 
 def varNames : List String :=
   ["a", "b", "x", "y1", "_z", "foo_bar", "r", "i32", "u8", "println", "new", "drop", "Drop",
-   "S", "self_", "iff", "letx", "ab_cd", "__", "mut_"]
+   "S", "self_", "iff", "letx", "ab_cd", "__", "mut_", "Box"]
 def structNames : List String := ["S", "T", "Node", "Pair", "a_b", "Drop_", "Boxed"]
-def fnNames : List String := ["f", "g", "main", "println", "new", "id_", "i64"]
-def fieldNames : List String := ["a", "b", "f", "next", "u8", "len", "x0"]
+def fnNames : List String := ["f", "g", "main", "println", "new", "id_", "i64", "Box"]
+def fieldNames : List String := ["a", "b", "f", "next", "u8", "len", "x0", "Box"]
 
 def genTy : Nat → G STy
   | 0 => do pick [.int .u8, .int .i32, .int .i64, .int .u64, .bool, .unit]

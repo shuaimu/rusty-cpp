@@ -7,7 +7,9 @@
 #
 # 1. Unit tests in Lean: expected trees, rejected sources, parse (print p) = p
 #    on random trees.
-# 2. The command line: `dump --level surface`, and exit status 2 for a parse error.
+# 2. The command line: `dump`, and the exit status of a parse error, of running
+#    out of fuel and of a usage error. After the rustc runs: `rustspec run` at
+#    every level prints and exits like the rustc binary on accept/.
 # 3. Against rustc ($RUSTC, default `rustc +1.95.0`): every file in accept/ and
 #    rustc/ is compiled and run three times, as written, printed back by us,
 #    and in our explicit form (every operator parenthesized, every statement in
@@ -45,7 +47,15 @@ done
 printf 'fn main() {\n    x += 1;\n}\n' > "$work/reject.rs"
 "$bin" run "$work/reject.rs" 2> "$work/reject.err"; st=$?
 if [ $st = 2 ] && grep -q "rejected by parser: .*reject.rs:2:7: compound assignment" "$work/reject.err"
-then ok "command line"; else bad "command line: exit $st, $(cat "$work/reject.err")"; fi
+then ok "command line: a parse error exits with 2"; else bad "command line: exit $st, $(cat "$work/reject.err")"; fi
+"$bin" run --fuel 3 tests/parser/accept/recursion.rs > /dev/null 2>&1; st=$?
+[ $st = 3 ] && ok "command line: out of fuel exits with 3" || bad "command line: out of fuel gave exit $st"
+for lv in surface core drops flat; do
+  "$bin" dump --level $lv tests/parser/accept/drops.rs > "$work/dump.txt" 2>&1 && [ -s "$work/dump.txt" ] \
+    || bad "rustspec dump --level $lv"
+done
+"$bin" run --level surface tests/parser/accept/drops.rs > /dev/null 2>&1; st=$?
+[ $st = 1 ] || bad "command line: a usage error gave exit $st"
 
 # 3. and 4. rustc
 if ! $RUSTC --version > /dev/null 2>&1; then
@@ -61,7 +71,7 @@ sig() {
   local crate; crate=t_$(basename "$2" | tr -c 'A-Za-z0-9_\n' '_')
   if $RUSTC --edition 2021 -C panic=abort -C overflow-checks=on --cap-lints allow \
        --crate-name "$crate" "$1" -o "$2.bin" > "$2.log" 2>&1; then
-    ( "$2.bin" > "$2.out" ) 2> /dev/null  # quiet about a panic's abort
+    { "$2.bin" > "$2.out"; } 2> /dev/null  # also quiet about a panic's abort
     { echo "exit $?"; cat "$2.out"; } > "$2.sig"
     rm -f "$2.bin"
   else
@@ -107,6 +117,21 @@ for f in "${files[@]}"; do
   nfile=$((nfile + 1))
 done
 [ $nfile = ${#files[@]} ] && ok "rustc agrees on all $nfile files (as written, printed, explicit)"
+
+# The whole command line on the programs of accept/: every level prints what
+# the rustc binary prints, and exits the same way.
+ncli=0; ncli_want=0
+for f in tests/parser/accept/*.rs; do
+  n=$(basename "$f" .rs)
+  for lv in core drops flat; do
+    ncli_want=$((ncli_want + 1))
+    ( "$bin" run --level $lv "$f" > "$work/cli.out" 2> "$work/cli.err" )
+    { echo "exit $?"; cat "$work/cli.out"; } > "$work/cli.sig"
+    if cmp -s "$work/x/$n.orig.sig" "$work/cli.sig"; then ncli=$((ncli + 1))
+    else bad "rustspec run --level $lv $f differs from rustc: $(head -c 300 "$work/cli.err")"; fi
+  done
+done
+[ $ncli = $ncli_want ] && ok "rustspec run agrees with rustc on $((ncli / 3)) programs at all three levels"
 
 ngood=0
 for ((i = 0; i < ngen; i++)); do

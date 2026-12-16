@@ -410,9 +410,12 @@ partial def parsePrimary (c : Ctx) : P SExpr := do
       return .place (.var "self")
     fail "`self` is only allowed inside `fn drop(&mut self)`"
   | .ident "Box" =>
-    advance
-    unless ← isSym "::" do fail "`Box` is only supported in `Box::new(..)`"
-    advance
+    -- `Box` alone is an ordinary name (a variable may be called `Box`); a path
+    -- `Box::..` names the standard `Box` type, whatever variables exist
+    unless (← peekTok2) == .sym "::" do
+      advance
+      return ← parseAfterName c "Box"
+    advance; advance
     unless (← peekTok) == .ident "new" do fail "only `Box::new` is supported"
     advance
     if ← isSym "::" then fail "generics are not supported"
@@ -427,15 +430,9 @@ partial def parsePrimary (c : Ctx) : P SExpr := do
       if x == "println" then parsePrint c
       else fail s!"macros are not supported (only `println!`): `{x}!`"
     | .sym "::" => fail "paths are not supported (only `Box::new`)"
-    | .sym "(" =>
-      advance; advance
-      return .call x (← parseArgs c)
-    | .sym "{" =>
+    | _ =>
       advance
-      if c.noStruct then return .place (.var x)
-      advance
-      return .structLit x (← parseFields c)
-    | _ => advance; return .place (.var x)
+      parseAfterName c x
   | .kw k => fail (kwMessage k)
   | .str _ => fail "string literals are only allowed as the \"{}\" of `println!`"
   | .sym "|" | .sym "||" => fail "closures are not supported"
@@ -443,6 +440,19 @@ partial def parsePrimary (c : Ctx) : P SExpr := do
   | .sym "_" => fail "`_` is not supported"
   | .sym "#" => fail "attributes are not supported"
   | tok => fail s!"expected an expression, found {describe tok}"
+
+/-- What follows a name `x` (already consumed) in an expression: a call, a
+struct literal, or nothing (a variable). -/
+partial def parseAfterName (c : Ctx) (x : String) : P SExpr := do
+  match ← peekTok with
+  | .sym "(" =>
+    advance
+    return .call x (← parseArgs c)
+  | .sym "{" =>
+    if c.noStruct then return .place (.var x)
+    advance
+    return .structLit x (← parseFields c)
+  | _ => return .place (.var x)
 
 /-- Call arguments, after the `(`; consumes the `)`. -/
 partial def parseArgs (c : Ctx) : P SArgs := do

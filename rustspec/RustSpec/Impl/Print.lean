@@ -17,8 +17,9 @@ Compiled with rustc, it must behave exactly like the source it came from.
 The parser never produces, and the printer cannot write back faithfully:
 * `stmt false e rest` where `e` is not an `if` or a block, or where `rest` is
   `.nil` (a final `if` or block is the block's tail);
-* names that are keywords or not identifiers, `self` outside a `Drop` impl, a
-  variable called `Box`, struct types named like a primitive type.
+* names that are keywords, `_`, or not identifiers; `self` outside a `Drop`
+  impl; a type named `u8`, `i32`, `i64`, `u64`, `bool`, `Box`, or like another
+  primitive type.
 -/
 namespace RustSpec
 open Surface
@@ -65,15 +66,11 @@ def prec : SExpr → Nat
   | .un .. | .int true .. | .place (.deref _) => 6
   | _ => 7
 
-def isBlockLike : SExpr → Bool
-  | .block _ | .ite .. | .ifOnly .. => true
-  | _ => false
-
 /-- Does the written expression start with `{` or `if`? Then, as a statement,
 rustc would end the statement right after that part. -/
 def startsBlockLike : SExpr → Bool
   | .bin _ a _ => startsBlockLike a
-  | e => isBlockLike e
+  | e => e.isBlockLike
 
 /-- `-` followed by a literal would make a negative literal. -/
 def negNeedsParens : SExpr → Bool
@@ -120,7 +117,7 @@ def explicitParens : SExpr → Bool
 block-like expression without being one (`({1} - 1)`), or always in explicit
 form. -/
 def stmtParens (x : Bool) (e : SExpr) : Bool :=
-  if x then !explicitParens e else !isBlockLike e && startsBlockLike e
+  if x then !explicitParens e else !e.isBlockLike && startsBlockLike e
 
 mutual
 /-- `x`: explicit form; `ind`: indentation; `ns`: inside an `if` condition, so a
@@ -180,7 +177,7 @@ def stmts (x : Bool) (ind : Nat) : SBlock → String
   | .stmt false e rest =>
     indent ind ++
     (if x then "let _: () = " ++ expr x ind false 0 e ++ ";"
-     else if isBlockLike e then expr x ind false 0 e
+     else if e.isBlockLike then expr x ind false 0 e
      -- not canonical: the closest thing rustc reads the same way
      else paren (stmtParens x e) (expr x ind false 0 e) ++ ";") ++
     "\n" ++ stmts x ind rest

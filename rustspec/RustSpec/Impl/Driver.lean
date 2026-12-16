@@ -32,11 +32,13 @@ structure Passes where
 /-- Nothing linked: every pass after the parser reports "not linked yet". -/
 def Passes.placeholder : Passes := {}
 
-/-- Fuel bounds how deeply calls and drops nest (each nested call or drop
-uses one unit; calls one after the other do not add up). Building the handlers
-for fuel `n` takes time and stack proportional to `n` before the program
-starts, so the default is far above the nesting depth of real tests but small
-enough that this cost is negligible. -/
+/-- Fuel bounds how deeply calls and drops nest: each nested call or drop
+uses one unit, calls one after the other do not add up. `handlers P n` is built
+before the program starts, at a cost proportional to `n` (measured on an empty
+program: 0.01 s and 28 MB for 100000, 0.15 s and 200 MB for 1000000; the stack
+is not the limit). So the default is above the nesting depth of real tests
+(a recursion 99990 deep runs at every level, in at most 1.6 s for `flat`) but
+costs nothing noticeable. -/
 def defaultFuel : Nat := 100000
 
 inductive Level | surface | core | drops | flat
