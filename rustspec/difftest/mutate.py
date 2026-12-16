@@ -306,9 +306,19 @@ class Mut:
         return 'arg_count'
 
     def m_duplicate_item(self):
-        c = self.rng.randint(0, 3)
+        c = self.rng.randint(0, 5)
         structs = [it for it in self.items if it.k == 'structdef']
         fns = [it for it in self.items if it.k == 'fn']
+        drops = [it for it in self.items if it.k == 'drop']
+        if c == 4 and drops:
+            self.items.append(copy.deepcopy(self.pick(drops)))
+            return 'duplicate_drop_impl'
+        if c == 5 and structs:
+            # a struct that hides a prelude name (the trait `Drop`, `Box`, ...)
+            st = copy.deepcopy(self.pick(structs))
+            st.a[0] = self.pick(['Drop', 'Box', 'String', 'Option', 'drop', 'i32', 'bool'])
+            self.items.append(st)
+            return 'struct_named_' + st.a[0]
         if c == 0 and structs:
             self.items.append(copy.deepcopy(self.pick(structs)))
             return 'duplicate_struct'
