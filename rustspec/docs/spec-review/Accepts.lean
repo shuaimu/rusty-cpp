@@ -49,18 +49,17 @@ theorem plain_accepted : ElabProg (letPrint "Box") letPrintCore := letPrint_elab
 #guard ["Some", "None", "Ok", "Err", "_", "self"].all fun x => (elaborate (letPrint x)).isNone
 #guard (elaborate (letPrint "Box")).isSome
 
-/-- The statement form without `;` is accepted for any expression of type `()`,
-here `println!("{}", 1) println!("{}", 2)`, which has no Rust spelling. -/
+/-! The statement form without `;` was accepted for any expression of type `()`,
+here `println!("{}", 1) println!("{}", 2)`, which has no Rust spelling (issue w8-5;
+the proof was `.stmtNoSemi (.print ..) (.stmtNoSemi (.print ..) .nil)`). Since spec
+change 2 it needs `SExpr.isBlockLike`, and the program is rejected. -/
 def noSemi : SProgram := [.fn "main" [] .unit
   (.stmt false (.print (.int false 1 none)) (.stmt false (.print (.int false 2 none)) .nil))]
 def noSemiCore : Core.Program :=
   ⟨[], [⟨[], .unit, .seq (.print (.int .i32 1)) (.seq (.print (.int .i32 2)) .unit)⟩], 0⟩
-theorem noSemi_accepted : ElabProg noSemi noSemiCore := by
-  refine ⟨⟨G0, rfl, rfl, ?_, ?_, rfl, ⟨_, rfl, rfl, rfl⟩⟩⟩
-  · intro i d c hd; simp [G0] at hd
-  · refine .cons ?_ .nil
-    refine ElabFn.mk (Ts := []) rfl rfl (by simp) ?_
-    exact .stmtNoSemi (.print (.int rfl rfl (by simp)) (.inr ⟨_, rfl⟩))
-      (.stmtNoSemi (.print (.int rfl rfl (by simp)) (.inr ⟨_, rfl⟩)) .nil)
+#guard (elaborate noSemi).isNone
+-- An `if` without `;` is still accepted: `if true { println!("{}", 1) } println!("{}", 2);`
+#guard (elaborate [.fn "main" [] .unit (.stmt false
+  (.ifOnly (.bool true) (.tail (.print (.int false 1 none)))) (.stmt true (.print (.int false 2 none)) .nil))]).isSome
 
 end W8

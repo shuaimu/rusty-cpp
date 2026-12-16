@@ -8,12 +8,13 @@ open RustSpec
 
 namespace W8
 
-/-! ## Flat trusts `FnDef.slots`
+/-! ## Flat trusted `FnDef.slots` (issue w8-3, fixed by spec change 2)
 
-`Flat.runFn` checks for leaks with `allClean d.slots`, and `slots` is written by the
-flattener. A flattener that forgets a `drop` and also under-counts `slots` is not
-caught, and when the forgotten drop is not observable through fuel either, `Flat.run`
-equals `Drops.run` for every fuel. -/
+`Flat.runFn` checked for leaks with `allClean d.slots`, and `slots` was written by
+the flattener. A flattener that forgot a `drop` and also under-counted `slots` was not
+caught: with `slots := 0` the program below gave `Flat.run n = Drops.run n leakD` for
+every fuel `n`, and only `slots := 2` made it `stuck`. Since spec change 2 the bound is
+`FnDef.bound`, computed from the body, so the same program is caught. -/
 
 /-- Drops: `fn g() {}  fn main() { let b = Box::new(1); g(); }` with its drop written out. -/
 def leakD : Drops.Program :=
@@ -22,19 +23,17 @@ def leakD : Drops.Program :=
             ⟨0, .letE 0 (.boxNew (.int .i32 1)) (.seq (.call 0 .nil) (.drop ⟨0, []⟩))⟩],
     main := 1 }
 
-/-- A wrong flattening of `leakD`: the box in slot 0 is never dropped, and `slots := 0`. -/
-def leakF (slots : Nat) : Flat.Program :=
+/-- A wrong flattening of `leakD`: the box in slot 0 is never dropped. -/
+def leakF : Flat.Program :=
   { dropImpls := [],
-    fns := [⟨0, 0, .skip, .unit⟩,
-            ⟨0, slots, .seq (.letS 0 (.boxNew (.int .i32 1))) (.call 1 0 []), .unit⟩],
+    fns := [⟨0, .skip, .unit⟩,
+            ⟨0, .seq (.letS 0 (.boxNew (.int .i32 1))) (.call 1 0 []), .unit⟩],
     main := 1 }
 
--- Same observation at every fuel up to 50 (and the argument in spec-review.md shows
--- it for all fuel): the leak is invisible.
-#guard (List.range 50).all fun n => Flat.run n (leakF 0) == Drops.run n leakD
--- With an honest `slots := 2` the leak is caught:
-#guard Flat.run 5 (leakF 2) == .stuck
 #guard Drops.run 5 leakD == .done []
+-- Now caught at every fuel at which `main` gets to its end:
+#guard Flat.run 5 leakF == .stuck
+#guard (List.range 50).all fun n => n < 2 || Flat.run n leakF == .stuck
 
 /-! ## The value `main` returns is never checked
 
@@ -43,7 +42,9 @@ for any of the three interpreters. -/
 def mainLeaksD : Drops.Program := { dropImpls := [], fns := [⟨0, .boxNew (.int .i32 1)⟩], main := 0 }
 #guard Drops.run 5 mainLeaksD == .done []
 def mainLeaksF : Flat.Program :=
-  { dropImpls := [], fns := [⟨0, 1, .letS 0 (.boxNew (.int .i32 1)), .move 0⟩], main := 0 }
+  { dropImpls := [], fns := [⟨0, .letS 0 (.boxNew (.int .i32 1)), .move 0⟩], main := 0 }
 #guard Flat.run 5 mainLeaksF == .done []
+-- Left alone by spec change 2: `WTProgram` makes `main` return `()`, and the
+-- statements only ever run the output of a well-formed Core program.
 
 end W8
