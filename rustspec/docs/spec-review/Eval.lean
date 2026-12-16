@@ -288,4 +288,18 @@ def n14 := mainOnly [structD] <| .letE 0 D (mkD 1) <| .letE 1 D (mkD 2) <| .letE
   stmts [pr (i 0)]
 #guard runP n14 = "exit 0   out: 0 1 2"
 
+/-! ## Fuel is nesting depth, not a step count
+
+`fn g() { println!("{}", 1); }  fn main() { g(); g(); ... }` with 100 calls finishes
+with fuel 2 (`main` runs at depth 1, each `g` at depth 2); a chain of nested calls
+needs fuel equal to its depth. -/
+def manyCalls := prog [] [⟨[], .unit, stmts [pr (i 1)]⟩,
+  ⟨[], .unit, stmts ((List.replicate 100 (call 0 [])))⟩] 1
+#guard Core.run 2 manyCalls == .done (List.replicate 100 (.int 1))
+#guard Core.run 1 manyCalls == .timeout []
+/-- `fn f(n: i32) { if n > 0 { f(n - 1) } }` called with 10: depth 11 below `main`. -/
+def chain := prog [] [⟨[.int .i32], .unit, .ite (.bin .gt (v 0) (i 0)) (call 0 [.bin .sub (v 0) (i 1)]) .unit⟩,
+  ⟨[], .unit, stmts [call 0 [i 10]]⟩] 1
+#guard Core.run 12 chain == .done [] && Core.run 11 chain == .timeout []
+
 end W8
