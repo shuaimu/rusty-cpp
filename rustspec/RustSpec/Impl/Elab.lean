@@ -344,4 +344,92 @@ def elaborate (prog : Surface.SProgram) : Option Core.Program :=
       | none => none
     | _, _, _ => none
 
+/-! ## Examples
+
+Hand-built source programs, elaborated and run in Core (`none`: rejected).
+Traces are newest first. -/
+namespace Elab.Examples
+open Surface
+
+private def lit (n : Nat) : SExpr := .int false n none
+private def var (x : String) : SExpr := .place (.var x)
+private def say (e : SExpr) (rest : SBlock) : SBlock := .stmt true (.print e) rest
+private def main (body : SBlock) : SItem := .fn "main" [] .unit body
+private def run (p : SProgram) : Option Obs := (elaborate p).map (Core.run 50)
+
+/-- `struct P { x: i32, y: i32 }` whose `Drop` prints `self.x`. -/
+private def structP : List SItem :=
+  [.struct "P" [("x", .int .i32), ("y", .int .i32)],
+   .dropImpl "P" (say (.place (.field (.var "self") "x")) .nil)]
+/-- `P { y: 2, x: 1 }`, in a `Box` if `boxed`. -/
+private def newP (boxed : Bool) : SExpr :=
+  let e : SExpr := .structLit "P" (.cons "y" (lit 2) (.cons "x" (lit 1) .nil))
+  if boxed then .boxNew e else e
+
+-- `let x = 1; let x: u8 = 200; println!(x); let y = x + 55; println!(y);`: shadowing,
+-- and the literal `55` takes the type `u8` from the left operand.
+#guard run [main (.letS false "x" none (lit 1) (.letS false "x" (some (.int .u8)) (lit 200)
+  (say (var "x") (.letS false "y" none (.bin (.op .add) (var "x") (lit 55)) (say (var "y") .nil)))))]
+  = some (.done [.int 255, .int 200])
+-- `let x: u8 = 200; println!(x + 56)` overflows.
+#guard run [main (.letS false "x" (some (.int .u8)) (lit 200)
+  (say (.bin (.op .add) (var "x") (lit 56)) .nil))] = some (.panic [])
+-- `let x: u8 = 256;` and `-5u8` are rejected.
+#guard run [main (.letS false "x" (some (.int .u8)) (lit 256) .nil)] = none
+#guard run [main (say (.int true 5 (some .u8)) .nil)] = none
+-- Parameters take slots in order: `fn sub(a: i32, b: i32) -> i32 { a - b }`; wrong arity.
+#guard run [.fn "sub" [⟨false, "a", .int .i32⟩, ⟨false, "b", .int .i32⟩] (.int .i32)
+    (.tail (.bin (.op .sub) (var "a") (var "b"))),
+  main (say (.call "sub" (.cons (lit 10) (.cons (lit 3) .nil))) .nil)] = some (.done [.int 7])
+#guard run [.fn "sub" [⟨false, "a", .int .i32⟩, ⟨false, "b", .int .i32⟩] (.int .i32)
+    (.tail (.bin (.op .sub) (var "a") (var "b"))),
+  main (say (.call "sub" (.cons (lit 10) .nil)) .nil)] = none
+-- A local variable hides a function: `let f = 2; f();`.
+#guard run [.fn "f" [] (.int .i32) (.tail (lit 1)),
+  main (.letS false "f" none (lit 2) (.stmt true (.call "f" .nil) .nil))] = none
+-- Fields written out of order, read through a `Box`, and the `Drop` impl at the end.
+#guard run (structP ++ [main (.letS false "b" none (newP true)
+  (say (.place (.field (.var "b") "y")) .nil))]) = some (.done [.int 1, .int 2])
+-- Assigning through a `Box` needs `let mut`.
+#guard run (structP ++ [main (.letS false "b" none (newP true)
+  (.stmt true (.assign (.field (.var "b") "x") (lit 5)) .nil))]) = none
+#guard run (structP ++ [main (.letS true "b" none (newP true)
+  (.stmt true (.assign (.field (.var "b") "x") (lit 5)) .nil))]) = some (.done [.int 5])
+-- Moving out of a field is rejected; moving the whole variable is not.
+#guard run (structP ++ [.struct "Q" [("p", .named "P")], main
+  (.letS false "q" none (.structLit "Q" (.cons "p" (newP false) .nil))
+    (.letS false "r" none (.place (.field (.var "q") "p")) .nil))]) = none
+#guard run (structP ++ [.struct "Q" [("p", .named "P")], main
+  (.letS false "q" none (.structLit "Q" (.cons "p" (newP false) .nil))
+    (.letS false "r" none (var "q") .nil))]) = some (.done [.int 1])
+-- In a `Drop` impl, `self` may be assigned field by field but not moved or replaced.
+#guard run [.struct "P" [("x", .int .i32)], .dropImpl "P" (.letS false "s" none (var "self") .nil),
+  main .nil] = none
+#guard run [.struct "P" [("x", .int .i32)],
+  .dropImpl "P" (.stmt true (.assign (.var "self") (.structLit "P" (.cons "x" (lit 1) .nil))) .nil),
+  main .nil] = none
+#guard run [.struct "P" [("x", .int .i32)],
+  .dropImpl "P" (.stmt true (.assign (.field (.var "self") "x") (lit 7))
+    (say (.place (.field (.var "self") "x")) .nil)),
+  main (.letS false "p" none (.structLit "P" (.cons "x" (lit 1) .nil)) .nil)]
+  = some (.done [.int 7])
+-- A conditional move: `let a = mk(1); let b = mk(2); if true { let c = a; } println!("{}", 100);`
+-- drops `a` (through `c`) inside the `if`, then `b` at the end.
+#guard run ([.struct "S" [("v", .int .i32)], .dropImpl "S" (say (.place (.field (.var "self") "v")) .nil),
+  .fn "mk" [⟨false, "v", .int .i32⟩] (.named "S") (.tail (.structLit "S" (.cons "v" (var "v") .nil)))] ++
+  [main (.letS false "a" none (.call "mk" (.cons (lit 1) .nil))
+    (.letS false "b" none (.call "mk" (.cons (lit 2) .nil))
+      (.stmt false (.ifOnly (.bool true) (.letS false "c" none (var "a") .nil))
+        (say (lit 100) .nil))))]) = some (.done [.int 2, .int 100, .int 1])
+-- Recursion: `fn fact(n: u64) -> u64 { if n == 0 { 1 } else { n * fact(n - 1) } }`.
+#guard run [.fn "fact" [⟨false, "n", .int .u64⟩] (.int .u64)
+    (.tail (.ite (.bin (.op .eq) (var "n") (lit 0)) (.tail (lit 1))
+      (.tail (.bin (.op .mul) (var "n") (.call "fact" (.cons (.bin (.op .sub) (var "n") (lit 1)) .nil)))))),
+  main (say (.call "fact" (.cons (lit 20) .nil)) .nil)] = some (.done [.int 2432902008176640000])
+-- No `main`, or a `main` with parameters, is rejected.
+#guard run [.fn "f" [] .unit .nil] = none
+#guard run [.fn "main" [⟨false, "a", .int .i32⟩] .unit .nil] = none
+
+end Elab.Examples
+
 end RustSpec

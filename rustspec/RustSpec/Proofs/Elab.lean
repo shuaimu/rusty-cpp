@@ -13,7 +13,10 @@ Completeness also shows that the rules are deterministic: the function returns
 one result, so the judgement allows at most one. The only rule that needs a
 fact from outside its own premises is `ElabStruct.drop`, which finds the `Drop`
 impl by membership in the item list: there it is `globals` that guarantees the
-impl names are distinct (`globals_dropNodup`).
+impl names are distinct (`globals_dropNodup`). Name lookup (`Locals.find`,
+innermost first, so shadowing is resolved) and the parameter scope
+(`paramLocals`) are functions of the spec that the elaborator calls unchanged,
+so they need no lemma.
 -/
 namespace RustSpec
 open Surface Elab
@@ -81,13 +84,380 @@ theorem elabP_complete {G : Globals} {Δ : Locals} {sp : SPlace} {v : Local} {p 
 
 /-! ## Expressions, fields, arguments, blocks -/
 
+mutual
+theorem elabE_sound {G : Globals} :
+    ∀ (s : SExpr) {Δ : Locals} {exp : Option Ty} {c : Core.Expr} {T : Ty},
+      elabE G Δ exp s = some (c, T) → ElabE G Δ exp s c T
+  | .int neg n suf, Δ, exp, c, T, h => by
+    simp only [elabE] at h
+    split at h <;> try contradiction
+    next hc =>
+    cases h
+    exact .int rfl hc.1 hc.2
+  | .bool b, Δ, exp, c, T, h => by
+    simp only [elabE, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact .bool
+  | .unit, Δ, exp, c, T, h => by
+    simp only [elabE, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact .unit
+  | .place sp, Δ, exp, c, T, h => by
+    simp only [elabE] at h
+    split at h <;> try contradiction
+    next v p T' hp =>
+    split at h
+    next hcopy =>
+      cases h
+      exact .copy (elabP_sound hp) hcopy
+    next hnc =>
+      split at h <;> try contradiction
+      next hm =>
+      cases h
+      obtain ⟨slot, path⟩ := p
+      obtain ⟨hpath, hself⟩ := hm
+      simp only at hpath
+      subst hpath
+      exact .move (elabP_sound hp) (by simpa using hnc) hself
+  | .un .neg s, Δ, exp, c, T, h => by
+    simp only [elabE] at h
+    split at h <;> try contradiction
+    next c' t hs =>
+    split at h <;> try contradiction
+    next ht =>
+    cases h
+    exact .neg (elabE_sound s hs) ht
+  | .un .not s, Δ, exp, c, T, h => by
+    simp only [elabE] at h
+    split at h <;> try contradiction
+    next c' hs =>
+    cases h
+    exact .not (elabE_sound s hs)
+  | .bin (.op op) a b, Δ, exp, c, T, h => by
+    simp only [elabE] at h
+    split at h
+    next hop =>
+      split at h <;> try contradiction
+      next ca t ha =>
+      split at h <;> try contradiction
+      next cb B hb =>
+      split at h <;> try contradiction
+      next hB =>
+      subst hB
+      cases h
+      exact .arith hop (elabE_sound a ha) (elabE_sound b hb)
+    next hop =>
+      split at h <;> try contradiction
+      next ca t ha =>
+        split at h <;> try contradiction
+        next cb B hb =>
+        split at h <;> try contradiction
+        next hB =>
+        subst hB
+        cases h
+        exact .cmpInt (by simpa using hop) (elabE_sound a ha) (elabE_sound b hb)
+      next ca ha =>
+        split at h <;> try contradiction
+        next hop' =>
+        split at h <;> try contradiction
+        next cb B hb =>
+        split at h <;> try contradiction
+        next hB =>
+        subst hB
+        cases h
+        exact .cmpBool hop' (elabE_sound a ha) (elabE_sound b hb)
+  | .bin .and a b, Δ, exp, c, T, h => by
+    simp only [elabE] at h
+    split at h <;> try contradiction
+    next ca ha =>
+    split at h <;> try contradiction
+    next cb hb =>
+    cases h
+    exact .and (elabE_sound a ha) (elabE_sound b hb)
+  | .bin .or a b, Δ, exp, c, T, h => by
+    simp only [elabE] at h
+    split at h <;> try contradiction
+    next ca ha =>
+    split at h <;> try contradiction
+    next cb hb =>
+    cases h
+    exact .or (elabE_sound a ha) (elabE_sound b hb)
+  | .structLit s fields, Δ, exp, c, T, h => by
+    simp only [elabE] at h
+    split at h <;> try contradiction
+    next sid hs =>
+    split at h <;> try contradiction
+    next d hd =>
+    split at h <;> try contradiction
+    next order args hf =>
+    split at h <;> try contradiction
+    next ho =>
+    cases h
+    exact .structLit hs hd (elabFs_sound fields hf) ho.1 ho.2
+  | .boxNew s, Δ, exp, c, T, h => by
+    simp only [elabE] at h
+    split at h <;> try contradiction
+    next c' T' hs =>
+    cases h
+    exact .boxNew (elabE_sound s hs)
+  | .call f args, Δ, exp, c, T, h => by
+    simp only [elabE] at h
+    split at h <;> try contradiction
+    next hf =>
+    split at h <;> try contradiction
+    next i hi =>
+    split at h <;> try contradiction
+    next d hd =>
+    split at h <;> try contradiction
+    next cargs ha =>
+    cases h
+    exact .call hf hi hd (elabAs_sound args ha)
+  | .ite c t e, Δ, exp, ce, T, h => by
+    simp only [elabE] at h
+    split at h <;> try contradiction
+    next cc hc =>
+    split at h <;> try contradiction
+    next ct T1 ht =>
+    split at h <;> try contradiction
+    next cE T2 he =>
+    split at h <;> try contradiction
+    next hT =>
+    subst hT
+    cases h
+    exact .ite (elabE_sound c hc) (elabB_sound t ht) (elabB_sound e he)
+  | .ifOnly c t, Δ, exp, ce, T, h => by
+    simp only [elabE] at h
+    split at h <;> try contradiction
+    next cc hc =>
+    split at h <;> try contradiction
+    next ct ht =>
+    cases h
+    exact .ifOnly (elabE_sound c hc) (elabB_sound t ht)
+  | .block b, Δ, exp, c, T, h => by
+    simp only [elabE] at h
+    exact .block (elabB_sound b h)
+  | .assign sp s, Δ, exp, c, T, h => by
+    simp only [elabE] at h
+    split at h <;> try contradiction
+    next v p T' hp =>
+    split at h <;> try contradiction
+    next hm =>
+    split at h <;> try contradiction
+    next c' T'' hs =>
+    split at h <;> try contradiction
+    next hT =>
+    subst hT
+    cases h
+    exact .assign (elabP_sound hp) hm.1 hm.2 (elabE_sound s hs)
+  | .print s, Δ, exp, c, T, h => by
+    simp only [elabE] at h
+    split at h <;> try contradiction
+    next c' hs =>
+      cases h
+      exact .print (elabE_sound s hs) (.inl rfl)
+    next c' t hs =>
+      cases h
+      exact .print (elabE_sound s hs) (.inr ⟨t, rfl⟩)
+
+theorem elabFs_sound {G : Globals} :
+    ∀ (fs : SFields) {Δ : Locals} {d : GStruct} {order : List Nat} {args : Core.Args},
+      elabFs G Δ d fs = some (order, args) → ElabFs G Δ d fs order args
+  | .nil, Δ, d, order, args, h => by
+    simp only [elabFs, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact .nil
+  | .cons f s rest, Δ, d, order, args, h => by
+    simp only [elabFs] at h
+    split at h <;> try contradiction
+    next i hi =>
+    split at h <;> try contradiction
+    next g T hT =>
+    split at h <;> try contradiction
+    next c T' hs =>
+    split at h <;> try contradiction
+    next hT' =>
+    subst hT'
+    split at h <;> try contradiction
+    next order' args' hr =>
+    cases h
+    exact .cons hi hT (elabE_sound s hs) (elabFs_sound rest hr)
+
+theorem elabAs_sound {G : Globals} :
+    ∀ (as : SArgs) {Δ : Locals} {Ts : List Ty} {args : Core.Args},
+      elabAs G Δ Ts as = some args → ElabAs G Δ Ts as args
+  | .nil, Δ, [], args, h => by
+    simp only [elabAs, Option.some.injEq] at h
+    subst h
+    exact .nil
+  | .nil, Δ, _ :: _, args, h => by simp [elabAs] at h
+  | .cons s rest, Δ, [], args, h => by simp [elabAs] at h
+  | .cons s rest, Δ, T :: Ts, args, h => by
+    simp only [elabAs] at h
+    split at h <;> try contradiction
+    next c T' hs =>
+    split at h <;> try contradiction
+    next hT =>
+    subst hT
+    split at h <;> try contradiction
+    next args' hr =>
+    cases h
+    exact .cons (elabE_sound s hs) (elabAs_sound rest hr)
+
 theorem elabB_sound {G : Globals} :
     ∀ (b : SBlock) {Δ : Locals} {exp : Option Ty} {c : Core.Expr} {T : Ty},
-      elabB G Δ exp b = some (c, T) → ElabB G Δ exp b c T := sorry
+      elabB G Δ exp b = some (c, T) → ElabB G Δ exp b c T
+  | .nil, Δ, exp, c, T, h => by
+    simp only [elabB, Option.some.injEq, Prod.mk.injEq] at h
+    obtain ⟨rfl, rfl⟩ := h
+    exact .nil
+  | .tail s, Δ, exp, c, T, h => by
+    simp only [elabB] at h
+    exact .tail (elabE_sound s h)
+  | .stmt true s rest, Δ, exp, c, T, h => by
+    simp only [elabB] at h
+    split at h <;> try contradiction
+    next c' A hs =>
+    split at h <;> try contradiction
+    next cr T' hr =>
+    cases h
+    exact .stmt (elabE_sound s hs) (elabB_sound rest hr)
+  | .stmt false s rest, Δ, exp, c, T, h => by
+    simp only [elabB] at h
+    split at h <;> try contradiction
+    next c' hs =>
+    split at h <;> try contradiction
+    next cr T' hr =>
+    cases h
+    exact .stmtNoSemi (elabE_sound s hs) (elabB_sound rest hr)
+  | .letS m x none s rest, Δ, exp, c, T, h => by
+    simp only [elabB] at h
+    split at h <;> try contradiction
+    next hx =>
+    split at h <;> try contradiction
+    next c' A hs =>
+    split at h <;> try contradiction
+    next cr T' hr =>
+    cases h
+    exact .letS hx (elabE_sound s hs) (elabB_sound rest hr)
+  | .letS m x (some ann) s rest, Δ, exp, c, T, h => by
+    simp only [elabB] at h
+    split at h <;> try contradiction
+    next hx =>
+    split at h <;> try contradiction
+    next A hA =>
+    split at h <;> try contradiction
+    next c' A' hs =>
+    split at h <;> try contradiction
+    next hA' =>
+    subst hA'
+    split at h <;> try contradiction
+    next cr T' hr =>
+    cases h
+    exact .letTy hx hA (elabE_sound s hs) (elabB_sound rest hr)
+end
+
+mutual
+theorem elabE_complete {G : Globals} :
+    ∀ (s : SExpr) {Δ : Locals} {exp : Option Ty} {c : Core.Expr} {T : Ty},
+      ElabE G Δ exp s c T → elabE G Δ exp s = some (c, T)
+  | .int neg n suf, Δ, exp, c, T, h => by
+    cases h with
+    | int ht hr hs =>
+      subst ht
+      simp only [elabE]
+      exact ite_eq_left ⟨hr, hs⟩
+  | .bool b, Δ, exp, c, T, h => by cases h; rfl
+  | .unit, Δ, exp, c, T, h => by cases h; rfl
+  | .place sp, Δ, exp, c, T, h => by
+    cases h with
+    | copy hp hc => simp [elabE, elabP_complete hp, hc]
+    | move hp hc hn => simp [elabE, elabP_complete hp, hc, hn]
+  | .un .neg s, Δ, exp, c, T, h => by
+    cases h with
+    | neg hs ht => simp [elabE, elabE_complete s hs, ht]
+  | .un .not s, Δ, exp, c, T, h => by
+    cases h with
+    | not hs => simp [elabE, elabE_complete s hs]
+  | .bin (.op op) a b, Δ, exp, c, T, h => by
+    cases h with
+    | arith hop ha hb => simp [elabE, hop, elabE_complete a ha, elabE_complete b hb]
+    | cmpInt hop ha hb => simp [elabE, hop, elabE_complete a ha, elabE_complete b hb]
+    | cmpBool hop ha hb =>
+      have hop' : op.isArith = false := by rcases hop with rfl | rfl <;> rfl
+      simp [elabE, hop', hop, elabE_complete a ha, elabE_complete b hb]
+  | .bin .and a b, Δ, exp, c, T, h => by
+    cases h with
+    | and ha hb => simp [elabE, elabE_complete a ha, elabE_complete b hb]
+  | .bin .or a b, Δ, exp, c, T, h => by
+    cases h with
+    | or ha hb => simp [elabE, elabE_complete a ha, elabE_complete b hb]
+  | .structLit s fields, Δ, exp, c, T, h => by
+    cases h with
+    | structLit hs hd hf hn hl => simp [elabE, hs, hd, elabFs_complete fields hf, hn, hl]
+  | .boxNew s, Δ, exp, c, T, h => by
+    cases h with
+    | boxNew hs => simp [elabE, elabE_complete s hs]
+  | .call f args, Δ, exp, c, T, h => by
+    cases h with
+    | call hf hi hd ha => simp [elabE, hf, hi, hd, elabAs_complete args ha]
+  | .ite c t e, Δ, exp, ce, T, h => by
+    cases h with
+    | ite hc ht he =>
+      simp only [elabE, elabE_complete c hc, elabB_complete t ht, elabB_complete e he]
+      simp
+  | .ifOnly c t, Δ, exp, ce, T, h => by
+    cases h with
+    | ifOnly hc ht => simp [elabE, elabE_complete c hc, elabB_complete t ht]
+  | .block b, Δ, exp, c, T, h => by
+    cases h with
+    | block hb => simp [elabE, elabB_complete b hb]
+  | .assign sp s, Δ, exp, c, T, h => by
+    cases h with
+    | assign hp hm hn hs =>
+      simp only [elabE, elabP_complete hp]
+      rw [ite_eq_left ⟨hm, hn⟩]
+      simp [elabE_complete s hs]
+  | .print s, Δ, exp, c, T, h => by
+    cases h with
+    | print hs hT =>
+      rcases hT with rfl | ⟨t, rfl⟩ <;> simp [elabE, elabE_complete s hs]
+
+theorem elabFs_complete {G : Globals} :
+    ∀ (fs : SFields) {Δ : Locals} {d : GStruct} {order : List Nat} {args : Core.Args},
+      ElabFs G Δ d fs order args → elabFs G Δ d fs = some (order, args)
+  | .nil, Δ, d, order, args, h => by cases h; rfl
+  | .cons f s rest, Δ, d, order, args, h => by
+    cases h with
+    | cons hi hT hs hr => simp [elabFs, hi, hT, elabE_complete s hs, elabFs_complete rest hr]
+
+theorem elabAs_complete {G : Globals} :
+    ∀ (as : SArgs) {Δ : Locals} {Ts : List Ty} {args : Core.Args},
+      ElabAs G Δ Ts as args → elabAs G Δ Ts as = some args
+  | .nil, Δ, Ts, args, h => by cases h; rfl
+  | .cons s rest, Δ, Ts, args, h => by
+    cases h with
+    | cons hs hr => simp [elabAs, elabE_complete s hs, elabAs_complete rest hr]
 
 theorem elabB_complete {G : Globals} :
     ∀ (b : SBlock) {Δ : Locals} {exp : Option Ty} {c : Core.Expr} {T : Ty},
-      ElabB G Δ exp b c T → elabB G Δ exp b = some (c, T) := sorry
+      ElabB G Δ exp b c T → elabB G Δ exp b = some (c, T)
+  | .nil, Δ, exp, c, T, h => by cases h; rfl
+  | .tail s, Δ, exp, c, T, h => by
+    cases h with
+    | tail hs => simp [elabB, elabE_complete s hs]
+  | .stmt true s rest, Δ, exp, c, T, h => by
+    cases h with
+    | stmt hs hr => simp [elabB, elabE_complete s hs, elabB_complete rest hr]
+  | .stmt false s rest, Δ, exp, c, T, h => by
+    cases h with
+    | stmtNoSemi hs hr => simp [elabB, elabE_complete s hs, elabB_complete rest hr]
+  | .letS m x none s rest, Δ, exp, c, T, h => by
+    cases h with
+    | letS hx hs hr => simp [elabB, hx, elabE_complete s hs, elabB_complete rest hr]
+  | .letS m x (some ann) s rest, Δ, exp, c, T, h => by
+    cases h with
+    | letTy hx hA hs hr => simp [elabB, hx, hA, elabE_complete s hs, elabB_complete rest hr]
+end
 
 /-! ## Functions -/
 
