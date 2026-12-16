@@ -6,3 +6,6 @@ import RustSpec.Spec.Elab
 import RustSpec.Spec.Drops
 import RustSpec.Spec.Flat
 import RustSpec.Spec.Statements
+import RustSpec.Impl.Parser
+import RustSpec.Impl.Print
+import RustSpec.Impl.Driver
