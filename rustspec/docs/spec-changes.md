@@ -47,3 +47,13 @@ The rules accept a tree with a variable named `fn` or `1x`. Such a tree has no s
 text. Decision: the spec stays as it is, and it is the **parser's** duty that every name
 is a Rust identifier and not a keyword; W1 tests this. For stretch goal S2 the statement
 will need that condition on the names of the tree.
+
+## 3. Easier to read, same meaning (2026-12-16, from W8's readability notes)
+
+Comments and names only: a short guide to the Lean notation and a better explanation of
+fuel at the top of `Basic.lean`, comments on the hard rules, and three renames in
+`Elab.lean` (`exp` → `expected`, `reserved` → `notStructNames`, `bottoms` →
+`reachesLeaf`). No definition changed, and no proof had to be touched.
+
+Left for later, because they change definitions: named fields for `ElabProg`, splitting
+`globals`, a helper for `buildStruct` (R4, R6, R12 in `spec-review.md`).

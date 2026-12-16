@@ -7,8 +7,8 @@ SPEC FILE. Frozen: see docs/milestone-1.md, "Changing the spec".
 `HasTy P Γ I e T I'` reads: in program `P`, where variable `x` has type `Γ x`
 and certainly holds a value if `I x`, expression `e` has type `T`, and after it
 the variables that certainly hold a value are `I'`. A variable with `I x = false`
-may still hold one, for example after being moved on only one side of an `if`. This one judgement is both the type
-checker and the use-after-move checker.
+may still hold one, for example after being moved on only one side of an `if`.
+This one judgement is both the type checker and the use-after-move checker.
 -/
 namespace RustSpec.Core
 open RustSpec
@@ -57,12 +57,18 @@ inductive HasTy (P : Program) : Ctx → Inits → Expr → Ty → Inits → Prop
       HasTy P Γ I (.call f args) d.ret I'
   | ite : HasTy P Γ I c .bool I₀ → HasTy P Γ I₀ t T I₁ → HasTy P Γ I₀ e T I₂ →
       HasTy P Γ I (.ite c t e) T (I₁.both I₂)
+  /-- The body sees `x`. Afterwards `x` is out of scope, so it no longer counts as
+  holding a value. -/
   | letE : Γ x = none → HasTy P Γ I init T I₁ →
       HasTy P (Γ.set x T) (I₁.set x true) body R I₂ →
       HasTy P Γ I (.letE x T init body) R (I₂.set x false)
   | seq : HasTy P Γ I a A I₁ → HasTy P Γ I₁ b B I₂ → HasTy P Γ I (.seq a b) B I₂
+  /-- A whole variable can be assigned even if it was moved out; then it holds a value
+  again. -/
   | assignVar : Γ x = some T → HasTy P Γ I e T I' →
       HasTy P Γ I (.assign ⟨x, []⟩ e) .unit (I'.set x true)
+  /-- Part of a variable (`x.f = e`, `*x = e`) can be assigned only if `x` still holds a
+  value after `e` has run. -/
   | assignPath : Γ x = some R → ps ≠ [] → PathTy P R ps T → HasTy P Γ I e T I' →
       I' x = true → HasTy P Γ I (.assign ⟨x, ps⟩ e) .unit I'
   | print : HasTy P Γ I e T I' → T = .bool ∨ (∃ t, T = .int t) →
@@ -78,7 +84,8 @@ def Inits.ofParams (Ts : List Ty) : Inits := fun x => decide (x < Ts.length)
 
 mutual
 /-- In a `Drop` impl, `self` is only borrowed: it may not be moved out of, nor
-replaced as a whole. -/
+replaced as a whole. `self` is slot 0, so the two cases to look at are `move` and
+`assign`: no `move 0`, and no assignment to slot 0 with an empty path. -/
 def keepsSelf : Expr → Bool
   | .int _ _ | .bool _ | .unit | .copy _ => true
   | .move x => x != 0

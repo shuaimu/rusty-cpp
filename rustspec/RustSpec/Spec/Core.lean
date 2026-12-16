@@ -25,7 +25,7 @@ inductive Expr
   | boxNew (e : Expr)
   | call (f : Nat) (args : Args)
   | ite (c t e : Expr)
-  | letE (x : Nat) (ty : Ty) (init body : Expr)   -- `let x: ty = init; body`
+  | letE (x : Nat) (ty : Ty) (init body : Expr)   -- `let x: ty = init; body`, where `body` is the rest of the block
   | seq (a b : Expr)                    -- `a; b`
   | assign (p : Place) (e : Expr)       -- `p = e`
   | print (e : Expr)
@@ -85,7 +85,9 @@ def endScope (H : Handlers) (x : Nat) : M Env Unit := do
   | .absent => M.stuck
 
 /-- `p = v`, with `v` already evaluated: drop what `p` holds, if anything, then
-store `v`. Assigning to a moved-out variable drops nothing. -/
+store `v`. Assigning to a moved-out variable drops nothing. Such a variable can only
+be assigned as a whole, not one field of it. The drop cannot touch this function's
+variables, so the second `M.get` sees the same ones as the first. -/
 def assignTo (H : Handlers) (p : Place) (v : Val) : M Env Unit := do
   match (← M.get) p.slot, p.path with
   | .moved, [] => M.put ((← M.get).set p.slot (.live v))

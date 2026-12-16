@@ -4,9 +4,31 @@
 SPEC FILE. Frozen: see docs/milestone-1.md, "Changing the spec".
 
 All the languages of milestone 1 (Core, Drops, Flat) share these values, the
-same trace of printed events, and the same fuel discipline: **only a function
-call or a drop uses fuel**. That is what lets the correctness theorems say
-"same fuel, same observation".
+same trace of printed events, and the same fuel discipline.
+
+**Fuel** makes every run finish, so that a program that never ends still has a
+meaning. It limits how deeply calls and drops *nest*, not how many there are: a
+hundred calls in a row need no more fuel than one. A program that recurses forever
+runs out at every fuel; any other program finishes at some fuel. All languages use
+fuel at the same points, which is what lets the correctness theorems say "same
+fuel, same observation".
+
+## How to read the Lean in these files
+
+| Notation | Meaning |
+|---|---|
+| `inductive T | a | b (n : Nat)` | a type with two kinds of value, like a Rust `enum` |
+| `.int t i` | the case `int` of whatever type is expected here |
+| `⟨x, []⟩` | a structure with its fields in order, here `{ slot := x, path := [] }` |
+| `xs[i]?` | the `i`-th element, or `none` if there is none |
+| `(·.name = s)` | the function `fun d => d.name = s` |
+| `let v ← m` in a `do` block | run `m` and call its result `v`; stop here if it fails |
+| `a <|> b` | `a` if it is `some`, else `b` |
+| `f x y` | the call `f(x, y)` |
+
+A rule such as `| boxNew : A → B → C` reads "if `A` and `B` hold, then `C` holds". A name
+that a rule does not introduce, like `Γ` or `T`, stands for anything: the rule holds for
+every choice of it.
 -/
 namespace RustSpec
 
@@ -79,7 +101,8 @@ def Env.ofArgs (vs : List Val) : Env := fun x =>
 inductive Event | int (i : Int) | bool (b : Bool)
 deriving Repr, DecidableEq
 
-/-- Printed events, **newest first**. -/
+/-- Printed events, **newest first**: `[.int 3, .int 2, .int 1]` means that the program
+printed 1, then 2, then 3. -/
 abbrev Trace := List Event
 
 /-- What a whole program run shows to the outside. A panic aborts
@@ -215,7 +238,10 @@ def Val.write : Val → List Proj → Val → Option Val
   | _, _, _ => none
 
 /-- Struct fields are evaluated in the order written, but stored in declaration
-order. `order[k]` is the field index of the `k`-th written value. -/
+order. `order[k]` is the field index of the `k`-th written value.
+
+Example: for `struct S { a, b }`, the expression `S { b: e₁, a: e₂ }` has `order = [1, 0]`.
+Its values arrive as `[v₁, v₂]` and are stored as `[v₂, v₁]`. -/
 def buildStruct (sid : Nat) (order : List Nat) (vs : List Val) : M σ Val :=
   if order.length = vs.length then
     match (List.range vs.length).mapM (fun i => (order.idxOf? i).bind (vs[·]?)) with
