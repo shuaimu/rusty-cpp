@@ -6,3 +6,4 @@ import RustSpec.Spec.Elab
 import RustSpec.Spec.Drops
 import RustSpec.Spec.Flat
 import RustSpec.Spec.Statements
+import RustSpec.Impl.Flatten
