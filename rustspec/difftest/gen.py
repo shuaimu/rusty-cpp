@@ -293,6 +293,7 @@ class Gen:
             opts = [(3, 'lit'), (5 if places else 0, 'place'),
                     (2.5 if deep else 0, 'arith'),
                     (1 if deep and t[1] in SIGNED else 0, 'neg'),
+                    (0.06, 'edge'),
                     (3 if fns else 0, 'call'),
                     (1.2 if deep else 0, 'block'), (1 if deep else 0, 'if')]
             c = self.wpick(opts)
@@ -320,6 +321,8 @@ class Gen:
                 return N('bin', op, a, b)
             if c == 'neg':
                 return N('un', 'neg', self.expr(t, known, d - 1))
+            if c == 'edge':
+                return self.edge(t[1])
             if c == 'call':
                 return self.call(self.pick(fns), d)
             if c == 'block':
@@ -400,6 +403,24 @@ class Gen:
         if c == 'block':
             return self.move_block(t, known, d)
         return self.if_expr(t, known, d)
+
+    def edge(self, t):
+        """Arithmetic at the edges of the range: some of it panics."""
+        lo, hi = RANGE[t]
+        self.stats['edge'] = self.stats.get('edge', 0) + 1
+        lit = lambda v: self.int_lit(t, True, v)  # noqa: E731
+        opts = [('+', hi, 0), ('+', hi, 1), ('-', lo, 0), ('-', lo, 1), ('*', hi, 1), ('*', hi, 2),
+                ('/', hi, 1), ('%', hi, hi), ('/', 0, 1)]
+        if t in SIGNED:
+            opts += [('/', lo, -1), ('%', lo, -1), ('/', lo, 1), ('%', lo, 1), ('%', lo, 2),
+                     ('/', hi, -1), ('%', -7, 3), ('%', 7, -3), ('/', -7, 2), ('neg', lo, 0), ('neg', hi, 0)]
+        op, a, b = self.pick(opts)
+        if op == 'neg':
+            # `-(x)` of a variable, not a literal: a literal would be folded
+            return N('un', 'neg', N('block', Block([N('let', False, 'e_0', ('int', t), lit(a))],
+                                                   N('place', N('var', 'e_0')))))
+        return N('bin', op, N('block', Block([N('let', False, 'e_0', ('int', t), lit(a))],
+                                             N('place', N('var', 'e_0')))), lit(b))
 
     def struct_lit(self, t, d):
         st = self.struct_of(t)
@@ -503,7 +524,7 @@ class Gen:
             return self.pick(free)
         i = 1
         while True:
-            x = '%s%d' % (self.pick(VAR_NAMES), i)
+            x = '%s_%d' % (self.pick(VAR_NAMES), i)
             if x not in taken:
                 return x
             i += 1
