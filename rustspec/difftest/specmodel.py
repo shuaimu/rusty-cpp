@@ -664,12 +664,14 @@ BUGS = {
     'lower_forgets_param_drop': 'Lower',  # parameter 0 is never dropped
     'lower_forgets_scope_drop': 'Lower',  # a `let` variable is never dropped
     'lower_forgets_field_assign_drop': 'Lower',  # `p.f = e` forgets the old field
+    # in the flattener (Impl/Flatten.lean): the temporary of `e;` keeps its value
+    'flatten_forgets_discard': 'Flat',
 }
 
 
 def bug_levels(name):
     return {'Core': ('core',), 'Basic': ('core', 'drops', 'flat'),
-            'Lower': ('drops', 'flat')}[BUGS[name]]
+            'Lower': ('drops', 'flat'), 'Flat': ('flat',)}[BUGS[name]]
 
 
 def needs_drop(v):
@@ -971,6 +973,8 @@ class Machine:
             return r
         if k == 'seq':
             v = self.eval(H, env, e[1])
+            if 'flatten_forgets_discard' in self.bugs and needs_drop(v):
+                raise Stuck()
             if 'stmt_value_not_dropped' not in self.bugs:
                 self.drop(H, v)
             return self.eval(H, env, e[2])
@@ -1024,6 +1028,8 @@ class Machine:
                 e = body
             elif e[0] == 'seq':
                 v = self.eval(H, env, e[1])
+                if 'flatten_forgets_discard' in self.bugs and needs_drop(v):
+                    raise Stuck()
                 if 'stmt_value_not_dropped' not in self.bugs:
                     self.drop(H, v)
                 e = e[2]

@@ -9,8 +9,8 @@ For each difftest/seeded/*.patch: apply it (exactly, `patch -F0`) to a copy of
 the project in $TMPDIR, rebuild, and run the harness on tests/ok and N
 generated programs, stopping at the first failure. A bug is "caught" if the
 harness reports a failure. The engine is the `rustspec` executable if the
-project defines it, else difftest/lean/Driver.lean (real passes, levels core and
-drops; the parser is difftest/rsast.py). Each patch is reverted before the
+project defines it, else difftest/lean/Driver.lean (real passes, levels core,
+drops and flat; the parser is difftest/rsast.py). Each patch is reverted before the
 next one. Exit status 0 only if every bug is caught.
 
 Outcomes: caught, NOT CAUGHT, patch failed (stale anchors: rerun
@@ -116,7 +116,7 @@ def main():
             if engine == 'auto':
                 engine = 'exe' if has_exe(copy) else 'lean'
             targets = ['rustspec'] if engine == 'exe' else [
-                'RustSpec.Impl.Elab', 'RustSpec.Impl.Check', 'RustSpec.Impl.LowerDrops']
+                'RustSpec.Impl.Elab', 'RustSpec.Impl.Check', 'RustSpec.Impl.LowerDrops', 'RustSpec.Impl.Flatten']
             t = time.time()
             r = lake(copy, ['build'] + targets)
             print('base build (%s): %s in %.0fs' % (engine, 'ok' if r.returncode == 0 else 'FAILED', time.time() - t))

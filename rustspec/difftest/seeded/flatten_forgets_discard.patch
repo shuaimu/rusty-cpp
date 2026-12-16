@@ -1,0 +1,15 @@
+Bug: the flattener forgets to drop the value of a statement `e;`
+Knob: flatten_forgets_discard
+Levels: flat
+
+--- a/RustSpec/Impl/Flatten.lean
++++ b/RustSpec/Impl/Flatten.lean
+@@ -91,7 +91,7 @@
+       .seq (expr e k (k + 1)) (.seq (.store p (.move k)) (unitTo dst))
+   | .drop p, dst, _ => .seq (.drop p) (unitTo dst)
+   | .discard e, dst, k =>
+-      .seq (expr e k (k + 1)) (.seq (.drop ⟨k, []⟩) (unitTo dst))
++      .seq (expr e k (k + 1)) (unitTo dst)
+   | .setFlag x b, dst, _ => .seq (.setFlag x b) (unitTo dst)
+   | .ifFlag x e, dst, k => .seq (.ifFlag x (expr e k (k + 1))) (unitTo dst)
+   | .print e, dst, k => .seq (expr e k (k + 1)) (.seq (.print (.move k)) (unitTo dst))

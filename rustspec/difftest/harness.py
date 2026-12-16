@@ -435,7 +435,7 @@ def main(argv=None):
     ap.add_argument('--standin', action='store_true', help='use difftest/standin/rustspec')
     ap.add_argument('--engine', choices=['exe', 'lean'], default='exe',
                     help='exe: the rustspec executable; lean: difftest/lean/Driver.lean with the '
-                         'real passes (core and drops only) and rsast.py as the parser')
+                         'real passes (elaborate, checkProgram, lowerDrops, flatten) and rsast.py as the parser')
     ap.add_argument('--lean-project', default=ROOT, help='rustspec project for --engine lean')
     ap.add_argument('--levels', default=','.join(LEVELS))
     ap.add_argument('--fuel', type=int, default=1000)
@@ -464,7 +464,7 @@ def main(argv=None):
     a.levels = [x for x in a.levels.split(',') if x]
     a.jobs = max(1, min(a.jobs, 8))
     if a.engine == 'lean':
-        a.levels = [x for x in a.levels if x in ('core', 'drops')]
+        a.levels = [x for x in a.levels if x in LEVELS]
         a.rustspec = 'lean:' + a.lean_project
     elif not (os.path.isfile(a.rustspec) and os.access(a.rustspec, os.X_OK)):
         print('harness: no rustspec executable at %s' % a.rustspec)

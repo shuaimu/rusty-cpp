@@ -4,7 +4,7 @@ Levels: core,drops,flat
 
 --- a/RustSpec/Spec/Basic.lean
 +++ b/RustSpec/Spec/Basic.lean
-@@ -256,9 +256,12 @@
+@@ -282,9 +282,12 @@
    | .box v, tr => H.drop v tr
    | .struct sid fs, tr => match impl sid with
      | none => dropAll H fs tr

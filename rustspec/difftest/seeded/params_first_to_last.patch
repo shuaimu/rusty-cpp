@@ -4,7 +4,7 @@ Levels: core
 
 --- a/RustSpec/Spec/Core.lean
 +++ b/RustSpec/Spec/Core.lean
-@@ -147,7 +147,7 @@
+@@ -149,7 +149,7 @@
  /-- Drop the parameters, last one first. -/
  def endParams (H : Handlers) : Nat → M Env Unit
    | 0 => pure ()

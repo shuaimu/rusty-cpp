@@ -293,7 +293,7 @@ class Gen:
             opts = [(3, 'lit'), (5 if places else 0, 'place'),
                     (2.5 if deep else 0, 'arith'),
                     (1 if deep and t[1] in SIGNED else 0, 'neg'),
-                    (0.06, 'edge'),
+                    (0.015, 'edge'),
                     (3 if fns else 0, 'call'),
                     (1.2 if deep else 0, 'block'), (1 if deep else 0, 'if')]
             c = self.wpick(opts)

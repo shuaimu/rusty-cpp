@@ -4,7 +4,7 @@ Levels: core,drops,flat
 
 --- a/RustSpec/Spec/Basic.lean
 +++ b/RustSpec/Spec/Basic.lean
-@@ -253,7 +253,7 @@
+@@ -279,7 +279,7 @@
  def dropGlue (H : Handlers) (impl : Nat → Option (Val → Trace → Res Val)) :
      Val → Trace → Res Unit
    | .int _ _, tr | .bool _, tr | .unit, tr => .ok () tr

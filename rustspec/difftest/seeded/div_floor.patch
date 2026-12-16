@@ -4,7 +4,7 @@ Levels: core,drops,flat
 
 --- a/RustSpec/Spec/Basic.lean
 +++ b/RustSpec/Spec/Basic.lean
-@@ -165,7 +165,7 @@
+@@ -188,7 +188,7 @@
    | .add => checked t (a + b)
    | .sub => checked t (a - b)
    | .mul => checked t (a * b)

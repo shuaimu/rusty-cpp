@@ -4,7 +4,7 @@ Levels: core
 
 --- a/RustSpec/Spec/Core.lean
 +++ b/RustSpec/Spec/Core.lean
-@@ -98,8 +98,15 @@
+@@ -100,8 +100,15 @@
      | none => M.stuck
    | _, _ => M.stuck
  
@@ -21,7 +21,7 @@ Levels: core
    | .int t i => pure (.int t i)
    | .bool b => pure (.bool b)
    | .unit => pure .unit
-@@ -122,9 +129,7 @@
+@@ -124,9 +131,7 @@
        | _ => M.stuck
    | .letE x _ init body => do
        declare x (← eval H init)
@@ -32,7 +32,7 @@ Levels: core
    | .seq a b => do
        let v ← eval H a
        M.lift (H.drop v)
-@@ -136,12 +141,26 @@
+@@ -138,12 +143,26 @@
    | .print e => do
        printVal (← eval H e)
        pure .unit

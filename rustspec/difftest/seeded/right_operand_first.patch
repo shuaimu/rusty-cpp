@@ -4,7 +4,7 @@ Levels: core
 
 --- a/RustSpec/Spec/Core.lean
 +++ b/RustSpec/Spec/Core.lean
-@@ -107,8 +107,8 @@
+@@ -109,8 +109,8 @@
    | .move x => takeSlot x
    | .un op e => do evalUn op (← eval H e)
    | .bin op a b => do

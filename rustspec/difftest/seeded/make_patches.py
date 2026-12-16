@@ -24,6 +24,7 @@ ROOT = os.path.dirname(os.path.dirname(HERE))
 CORE = 'RustSpec/Spec/Core.lean'
 BASIC = 'RustSpec/Spec/Basic.lean'
 LOWER = 'RustSpec/Impl/LowerDrops.lean'
+FLATTEN = 'RustSpec/Impl/Flatten.lean'
 
 EVAL_BIN = """  | .bin op a b => do
       let v ← eval H a
@@ -286,6 +287,13 @@ end"""),
      'the drop lowering forgets to drop the old value of an assigned field', [
         ("""      .store ⟨x, pr :: ps⟩ (.after (lowerE e) (.drop ⟨x, pr :: ps⟩))""",
          """      .store ⟨x, pr :: ps⟩ (lowerE e)"""),
+    ]),
+    ('flatten_forgets_discard', FLATTEN, 'flat',
+     'the flattener forgets to drop the value of a statement `e;`', [
+        ("""  | .discard e, dst, k =>
+      .seq (expr e k (k + 1)) (.seq (.drop ⟨k, []⟩) (unitTo dst))""",
+         """  | .discard e, dst, k =>
+      .seq (expr e k (k + 1)) (unitTo dst)"""),
     ]),
 ]
 

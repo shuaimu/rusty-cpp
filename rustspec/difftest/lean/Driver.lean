@@ -1,6 +1,7 @@
 import RustSpec.Impl.Elab
 import RustSpec.Impl.Check
 import RustSpec.Impl.LowerDrops
+import RustSpec.Impl.Flatten
 /-!
 # Batch driver for difftest, until the `rustspec` executable exists
 
@@ -9,12 +10,13 @@ import RustSpec.Impl.LowerDrops
 INPUT has one program per line: an id, a space, and the Surface syntax tree as
 an s-expression (written by difftest/leanbridge.py from difftest/rsast.py's
 parser, which stands in for the real one). For each program and each level in
-LEVELS (comma separated, from core and drops) it prints
+LEVELS (comma separated, from core, drops and flat) it prints
 
   RESULT id level status event,event,...      status: done panic timeout stuck
   RESULT id - reject phase                     phase: sexp elaborate check
 
-using the real `elaborate`, `checkProgram`, `Core.run` and `Drops.run ∘ lowerDrops`.
+using the real `elaborate`, `checkProgram`, `Core.run`, `Drops.run ∘ lowerDrops` and
+`Flat.run ∘ flatten ∘ lowerDrops`.
 This file is a test tool: it is not part of the library and may use `partial`.
 -/
 open RustSpec Surface
@@ -165,6 +167,7 @@ def runOne (fuel : Nat) (levels : List String) (id : String) (body : String) : I
           for lv in levels do
             let o := if lv == "core" then Core.run fuel P
               else if lv == "drops" then Drops.run fuel (lowerDrops P)
+              else if lv == "flat" then Flat.run fuel (flatten (lowerDrops P))
               else .stuck
             IO.println s!"RESULT {id} {lv} {showObs o}"
 
