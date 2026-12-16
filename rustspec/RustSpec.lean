@@ -9,3 +9,14 @@ import RustSpec.Spec.Statements
 import RustSpec.Impl.Parser
 import RustSpec.Impl.Print
 import RustSpec.Impl.Driver
+import RustSpec.Impl.Elab
+import RustSpec.Proofs.Elab
+import RustSpec.Proofs.SafetyFuel
+import RustSpec.Proofs.Safety
+import RustSpec.Impl.Check
+import RustSpec.Proofs.Check
+import RustSpec.Impl.LowerDrops
+import RustSpec.Proofs.LowerDrops
+import RustSpec.Impl.Flatten
+import RustSpec.Proofs.Flatten
+import RustSpec.Compile
