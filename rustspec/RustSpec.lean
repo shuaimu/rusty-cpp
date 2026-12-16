@@ -14,3 +14,5 @@ import RustSpec.Impl.Check
 import RustSpec.Proofs.Check
 import RustSpec.Impl.LowerDrops
 import RustSpec.Proofs.LowerDrops
+import RustSpec.Impl.Flatten
+import RustSpec.Proofs.Flatten
