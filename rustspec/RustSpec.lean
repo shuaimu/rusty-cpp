@@ -10,3 +10,5 @@ import RustSpec.Impl.Elab
 import RustSpec.Proofs.Elab
 import RustSpec.Proofs.SafetyFuel
 import RustSpec.Proofs.Safety
+import RustSpec.Impl.Check
+import RustSpec.Proofs.Check
