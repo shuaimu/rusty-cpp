@@ -252,7 +252,7 @@ def elabB (G : Globals) (Δ : Locals) (exp : Option Ty) : SBlock → Option (Cor
       | none => none
     | _ => none
   | .letS m x none s rest =>
-    if x ≠ "self" then
+    if x ∉ notVariables then
       match elabE G Δ none s with
       | some (c, A) =>
         match elabB G (Δ.push x A m) exp rest with
@@ -261,7 +261,7 @@ def elabB (G : Globals) (Δ : Locals) (exp : Option Ty) : SBlock → Option (Cor
       | none => none
     else none
   | .letS m x (some ann) s rest =>
-    if x ≠ "self" then
+    if x ∉ notVariables then
       match resolveTy (G.structs.map (·.name)) ann with
       | some A =>
         match elabE G Δ (some A) s with
@@ -285,7 +285,7 @@ def elabFn (G : Globals) : SItem → Option Core.FnDef
     match ps.mapM (fun p => resolveTy (G.structs.map (·.name)) p.ty),
           resolveTy (G.structs.map (·.name)) sret with
     | some Ts, some R =>
-      if ∀ p ∈ ps, p.name ≠ "self" then
+      if ∀ p ∈ ps, p.name ∉ notVariables then
         match elabB G (paramLocals (ps.zip Ts)) (some R) body with
         | some (c, R') => if R' = R then some ⟨Ts, R, c⟩ else none
         | none => none

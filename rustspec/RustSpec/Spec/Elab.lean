@@ -43,6 +43,11 @@ def reserved : List String :=
   ["Box", "Drop", "bool", "u8", "i32", "i64", "u64", "i8", "i16", "u16", "u32",
    "i128", "u128", "isize", "usize", "f32", "f64", "str", "char", "String", "Self", "self"]
 
+/-- Names that cannot name a variable. In a pattern, `_` binds nothing (so
+`let _ = e;` drops the value at once), and the others are the prelude's enum
+variants, which a pattern would match instead of binding. -/
+def notVariables : List String := ["self", "_", "Some", "None", "Ok", "Err"]
+
 def resolveTy (structNames : List String) : STy → Option Ty
   | .int t => some (.int t) | .bool => some .bool | .unit => some .unit
   | .named s => (structNames.findIdx? (· = s)).map .struct
@@ -197,9 +202,9 @@ inductive ElabB (G : Globals) : Locals → Option Ty → SBlock → Core.Expr �
   /-- A statement without `;` must have type `()`. -/
   | stmtNoSemi : ElabE G Δ (some .unit) s c .unit → ElabB G Δ exp rest cr T →
       ElabB G Δ exp (.stmt false s rest) (.seq c cr) T
-  | letS : x ≠ "self" → ElabE G Δ none s c A → ElabB G (Δ.push x A m) exp rest cr T →
+  | letS : x ∉ notVariables → ElabE G Δ none s c A → ElabB G (Δ.push x A m) exp rest cr T →
       ElabB G Δ exp (.letS m x none s rest) (.letE Δ.length A c cr) T
-  | letTy : x ≠ "self" → resolveTy (G.structs.map (·.name)) ann = some A →
+  | letTy : x ∉ notVariables → resolveTy (G.structs.map (·.name)) ann = some A →
       ElabE G Δ (some A) s c A → ElabB G (Δ.push x A m) exp rest cr T →
       ElabB G Δ exp (.letS m x (some ann) s rest) (.letE Δ.length A c cr) T
 end
@@ -215,7 +220,7 @@ def selfLocals (sid : Nat) : Locals := [⟨"self", 0, .struct sid, true⟩]
 inductive ElabFn (G : Globals) : SItem → Core.FnDef → Prop
   | mk : ps.mapM (fun p => resolveTy (G.structs.map (·.name)) p.ty) = some Ts →
       resolveTy (G.structs.map (·.name)) sret = some R →
-      (∀ p ∈ ps, p.name ≠ "self") →
+      (∀ p ∈ ps, p.name ∉ notVariables) →
       ElabB G (paramLocals (ps.zip Ts)) (some R) body c R →
       ElabFn G (.fn name ps sret body) ⟨Ts, R, c⟩
 
