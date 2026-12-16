@@ -546,4 +546,342 @@ theorem buildStruct_safe {d : StructDef} {order : List Nat} {vs : List Val} {Ts 
     simp only [Option.bind_some] at hU
     rw [hT] at hU; cases hU; exact hwU
 
+/-! ## Evaluation keeps the invariant and never gets stuck -/
+
+mutual
+theorem eval_safe (hH : HSafe P H) : ∀ (e : Expr) {Γ : Ctx} {I : Inits} {T : Ty} {I' : Inits},
+    HasTy P Γ I e T I' →
+    Triple (Inv P Γ I) (eval H e) (fun v ρ => ValTy P v T ∧ Inv P Γ I' ρ)
+  | .int _ _, _, _, _, _, h => by
+    cases h; exact Triple.pure fun _ hρ => ⟨.int, hρ⟩
+  | .bool _, _, _, _, _, h => by
+    cases h; exact Triple.pure fun _ hρ => ⟨.bool, hρ⟩
+  | .unit, _, _, _, _, h => by
+    cases h; exact Triple.pure fun _ hρ => ⟨.unit, hρ⟩
+  | .copy _, _, _, _, _, h => by
+    cases h with
+    | copy hΓ hI hp hc => exact readCopy_safe hΓ hI hp hc
+  | .move _, _, _, _, _, h => by
+    cases h with
+    | move hΓ hI _ => exact takeSlot_safe hΓ hI
+  | .un _ e, _, _, _, _, h => by
+    cases h with
+    | neg he hs =>
+      simp only [eval]
+      exact Triple.bind (eval_safe hH e he) fun _ => Triple.intro fun hv => evalUn_neg_safe hv hs
+    | not he =>
+      simp only [eval]
+      exact Triple.bind (eval_safe hH e he) fun _ => Triple.intro fun hv => evalUn_not_safe hv
+  | .bin _ a b, _, _, _, _, h => by
+    cases h with
+    | bin ha hb hop =>
+      simp only [eval]
+      exact Triple.bind (eval_safe hH a ha) fun _ => Triple.bind (eval_safe hH b hb).frame fun _ =>
+        Triple.intro fun hv => Triple.intro fun hw => evalBin_safe hop hv hw
+  | .mkStruct _ _ args, _, _, _, _, h => by
+    cases h with
+    | mkStruct hd hnd hlen hmap hargs =>
+      simp only [eval]
+      exact Triple.bind (evalArgs_safe hH args hargs) fun _ =>
+        Triple.intro fun hvs => buildStruct_safe hd hnd hlen hmap hvs
+  | .boxNew e, _, _, _, _, h => by
+    cases h with
+    | boxNew he =>
+      simp only [eval]
+      exact Triple.bind (eval_safe hH e he) fun _ =>
+        Triple.intro fun hv => Triple.pure fun _ hρ => ⟨.box hv, hρ⟩
+  | .call f args, _, _, _, _, h => by
+    cases h with
+    | call hf hargs =>
+      simp only [eval]
+      exact Triple.bind (evalArgs_safe hH args hargs) fun vs =>
+        Triple.intro fun hvs => Triple.lift fun tr => hH.call f _ vs tr hf hvs
+  | .ite c t e, _, _, _, _, h => by
+    cases h with
+    | ite hc ht he =>
+      simp only [eval]
+      refine Triple.bind (eval_safe hH c hc) fun v => Triple.intro fun hv => ?_
+      obtain ⟨b, rfl⟩ := hv.bool_inv
+      cases b
+      · exact (eval_safe hH e he).weaken (fun _ h => h) fun _ _ h => ⟨h.1, h.2.both_right⟩
+      · exact (eval_safe hH t ht).weaken (fun _ h => h) fun _ _ h => ⟨h.1, h.2.both_left⟩
+  | .letE _ _ init body, _, _, _, _, h => by
+    cases h with
+    | letE hΓ hinit hbody =>
+      simp only [eval]
+      exact Triple.bind (eval_safe hH init hinit) fun _ => Triple.bind (declare_safe hΓ) fun _ =>
+        Triple.bind (eval_safe hH body hbody) fun _ => Triple.intro fun hr =>
+          Triple.bind (endScope_safe hH hΓ) fun _ => Triple.pure fun _ hρ => ⟨hr, hρ⟩
+  | .seq a b, _, _, _, _, h => by
+    cases h with
+    | seq ha hb =>
+      simp only [eval]
+      exact Triple.bind (eval_safe hH a ha) fun _ => Triple.intro fun hv =>
+        Triple.bind (drop_safe hH hv) fun _ => eval_safe hH b hb
+  | .assign _ e, _, _, _, _, h => by
+    cases h with
+    | assignVar hΓ he =>
+      simp only [eval]
+      exact Triple.bind (eval_safe hH e he) fun _ => Triple.bind (assignVar_safe hH hΓ) fun _ =>
+        Triple.pure fun _ hρ => ⟨.unit, hρ⟩
+    | assignPath hΓ _ hp he hI =>
+      simp only [eval]
+      exact Triple.bind (eval_safe hH e he) fun _ =>
+        Triple.bind (assignPath_safe hH hΓ hp hI) fun _ => Triple.pure fun _ hρ => ⟨.unit, hρ⟩
+  | .print e, _, _, _, _, h => by
+    cases h with
+    | print he hT =>
+      simp only [eval]
+      exact Triple.bind (eval_safe hH e he) fun _ => Triple.intro fun hv =>
+        Triple.bind (printVal_safe hT hv) fun _ => Triple.pure fun _ hρ => ⟨.unit, hρ⟩
+theorem evalArgs_safe (hH : HSafe P H) :
+    ∀ (as : Args) {Γ : Ctx} {I : Inits} {Ts : List Ty} {I' : Inits},
+    HasTys P Γ I as Ts I' →
+    Triple (Inv P Γ I) (evalArgs H as) (fun vs ρ => ValTys P vs Ts ∧ Inv P Γ I' ρ)
+  | .nil, _, _, _, _, h => by
+    cases h; exact Triple.pure fun _ hρ => ⟨ValTys.nil, hρ⟩
+  | .cons e rest, _, _, _, _, h => by
+    cases h with
+    | cons he hrest =>
+      simp only [evalArgs]
+      exact Triple.bind (eval_safe hH e he) fun _ => Triple.bind (evalArgs_safe hH rest hrest).frame
+        fun _ => Triple.intro fun hv => Triple.intro fun hvs =>
+          Triple.pure fun _ hρ => ⟨ValTys.cons hv hvs, hρ⟩
+end
+
+/-! ## In a `Drop` impl, `self` (slot 0) stays initialized -/
+
+mutual
+theorem keeps_zero : ∀ (e : Expr) {Γ : Ctx} {I : Inits} {T : Ty} {I' : Inits},
+    HasTy P Γ I e T I' → keepsSelf e = true → Γ 0 ≠ none → I 0 = true → I' 0 = true
+  | .int _ _, _, _, _, _, h, _, _, hI => by cases h; exact hI
+  | .bool _, _, _, _, _, h, _, _, hI => by cases h; exact hI
+  | .unit, _, _, _, _, h, _, _, hI => by cases h; exact hI
+  | .copy _, _, _, _, _, h, _, _, hI => by cases h; exact hI
+  | .move x, _, _, _, _, h, hk, _, hI => by
+    cases h
+    simp only [keepsSelf, bne_iff_ne, ne_eq] at hk
+    simp only [Inits.set]
+    rw [ite_eq_right (Ne.symm hk)]; exact hI
+  | .un _ e, _, _, _, _, h, hk, hΓ, hI => by
+    simp only [keepsSelf] at hk
+    cases h with
+    | neg he _ => exact keeps_zero e he hk hΓ hI
+    | not he => exact keeps_zero e he hk hΓ hI
+  | .bin _ a b, _, _, _, _, h, hk, hΓ, hI => by
+    simp only [keepsSelf, Bool.and_eq_true] at hk
+    cases h with
+    | bin ha hb _ => exact keeps_zero b hb hk.2 hΓ (keeps_zero a ha hk.1 hΓ hI)
+  | .mkStruct _ _ args, _, _, _, _, h, hk, hΓ, hI => by
+    simp only [keepsSelf] at hk
+    cases h with
+    | mkStruct _ _ _ _ hargs => exact keeps_zeros args hargs hk hΓ hI
+  | .boxNew e, _, _, _, _, h, hk, hΓ, hI => by
+    simp only [keepsSelf] at hk
+    cases h with
+    | boxNew he => exact keeps_zero e he hk hΓ hI
+  | .call _ args, _, _, _, _, h, hk, hΓ, hI => by
+    simp only [keepsSelf] at hk
+    cases h with
+    | call _ hargs => exact keeps_zeros args hargs hk hΓ hI
+  | .ite c t e, _, _, _, _, h, hk, hΓ, hI => by
+    simp only [keepsSelf, Bool.and_eq_true] at hk
+    cases h with
+    | ite hc ht he =>
+      have h0 := keeps_zero c hc hk.1.1 hΓ hI
+      simp only [Inits.both, Bool.and_eq_true]
+      exact ⟨keeps_zero t ht hk.1.2 hΓ h0, keeps_zero e he hk.2 hΓ h0⟩
+  | .letE x _ init body, _, _, _, _, h, hk, hΓ, hI => by
+    simp only [keepsSelf, Bool.and_eq_true] at hk
+    cases h with
+    | letE hx hinit hbody =>
+      have hx0 : x ≠ 0 := fun e => hΓ (e ▸ hx)
+      have h1 := keeps_zero init hinit hk.1 hΓ hI
+      have h2 := keeps_zero body hbody hk.2
+        (by simp only [Ctx.set]; split <;> simp_all)
+        (by simp only [Inits.set]; split <;> simp_all)
+      simp only [Inits.set]
+      rw [ite_eq_right (Ne.symm hx0)]; exact h2
+  | .seq a b, _, _, _, _, h, hk, hΓ, hI => by
+    simp only [keepsSelf, Bool.and_eq_true] at hk
+    cases h with
+    | seq ha hb => exact keeps_zero b hb hk.2 hΓ (keeps_zero a ha hk.1 hΓ hI)
+  | .assign _ e, _, _, _, _, h, hk, hΓ, hI => by
+    simp only [keepsSelf, Bool.and_eq_true] at hk
+    cases h with
+    | assignVar _ he =>
+      have := keeps_zero e he hk.2 hΓ hI
+      simp only [Inits.set]; split <;> simp_all
+    | assignPath _ _ _ he _ => exact keeps_zero e he hk.2 hΓ hI
+  | .print e, _, _, _, _, h, hk, hΓ, hI => by
+    simp only [keepsSelf] at hk
+    cases h with
+    | print he _ => exact keeps_zero e he hk hΓ hI
+theorem keeps_zeros : ∀ (as : Args) {Γ : Ctx} {I : Inits} {Ts : List Ty} {I' : Inits},
+    HasTys P Γ I as Ts I' → keepsSelfs as = true → Γ 0 ≠ none → I 0 = true → I' 0 = true
+  | .nil, _, _, _, _, h, _, _, hI => by cases h; exact hI
+  | .cons e rest, _, _, _, _, h, hk, hΓ, hI => by
+    simp only [keepsSelfs, Bool.and_eq_true] at hk
+    cases h with
+    | cons he hrest => exact keeps_zeros rest hrest hk.2 hΓ (keeps_zero e he hk.1 hΓ hI)
+end
+
+/-! ## Functions and `Drop` impls -/
+
+theorem inv_ofParams (hvs : ValTys P vs Ts) :
+    Inv P (Ctx.ofParams Ts) (Inits.ofParams Ts) (Env.ofArgs vs) := by
+  constructor
+  · intro x hx
+    simp only [Ctx.ofParams] at hx
+    have : vs[x]? = none := List.getElem?_eq_none (by
+      rw [hvs.1]; exact (List.getElem?_eq_none_iff.1 hx))
+    simp only [Env.ofArgs, this]
+  · intro x T hx
+    simp only [Ctx.ofParams] at hx
+    have hl : x < vs.length := by rw [hvs.1]; exact (List.getElem?_eq_some_iff.1 hx).1
+    refine Or.inl ⟨vs[x], by simp only [Env.ofArgs, List.getElem?_eq_getElem hl], ?_⟩
+    exact hvs.2 x _ T (List.getElem?_eq_getElem hl) hx
+
+/-- What `endParams` needs: every slot below `k` holds a typed value or nothing. -/
+def EndOk (P : Program) (k : Nat) (ρ : Env) : Prop :=
+  ∀ x, x < k → ρ x = .moved ∨ ∃ v T, ρ x = .live v ∧ ValTy P v T
+
+theorem endParams_safe (hH : HSafe P H) :
+    ∀ k, Triple (EndOk P k) (endParams H k) (fun _ _ => True)
+  | 0 => Triple.pure fun _ _ => trivial
+  | k + 1 => by
+    simp only [endParams]
+    refine Triple.bind (Q := fun _ ρ => EndOk P k ρ) ?_ fun _ => endParams_safe hH k
+    intro ρ tr h
+    have hrest : EndOk P k (ρ.set k .absent) := fun x hx => by
+      simp only [Env.set, ite_eq_right (Nat.ne_of_lt hx)]
+      exact h x (Nat.lt_succ_of_lt hx)
+    rcases h k (Nat.lt_succ_self k) with hm | ⟨v, T, hv, hvT⟩
+    · simp only [endScope, bind_apply, get_apply, hm, put_apply]
+      exact Good.ok hrest
+    · simp only [endScope, bind_apply, get_apply, hv, put_apply]
+      exact good_lift (hH.drop v T tr hvT) fun _ _ => hrest
+
+theorem good_runIn {m : M σ α} (h : Good (fun a _ => Q a) (m s tr)) :
+    GoodV Q (M.runIn m s tr) := by
+  rw [runIn_apply]
+  revert h
+  cases m s tr with
+  | ok p tr' => exact id
+  | panic _ => intro; trivial
+  | timeout _ => intro; trivial
+  | stuck => intro h; exact h
+
+theorem runFn_safe (hH : HSafe P H) (hwt : WTFn P d) (hvs : ValTys P vs d.params) :
+    GoodV (fun v => ValTy P v d.ret) (runFn H d vs tr) := by
+  obtain ⟨I', hbody⟩ := hwt.typed
+  unfold runFn
+  rw [ite_eq_left hvs.1]
+  apply good_runIn
+  refine (Triple.bind (eval_safe hH d.body hbody) fun _ => Triple.intro fun hr =>
+    Triple.bind ((endParams_safe hH d.params.length).weaken (pre' := Inv P _ I') ?_ fun _ _ h => h)
+      fun _ => Triple.pure fun _ _ => hr) _ tr (inv_ofParams hvs)
+  intro ρ hinv x hx
+  have hΓ : Ctx.ofParams d.params x = some d.params[x] := by
+    simp only [Ctx.ofParams, List.getElem?_eq_getElem hx]
+  rcases hinv.typed x _ hΓ with ⟨v, hv, hvT⟩ | ⟨_, hm⟩
+  · exact Or.inr ⟨v, _, hv, hvT⟩
+  · exact Or.inl hm
+
+theorem runDropImpl_safe (hH : HSafe P H) (hwt : WTDropImpl P sid body)
+    (hself : ValTy P self (.struct sid)) :
+    GoodV (fun v => ValTy P v (.struct sid)) (runDropImpl H body self tr) := by
+  obtain ⟨I', hbody⟩ := hwt.typed
+  have h0 : I' 0 = true := keeps_zero body hbody hwt.keeps
+    (by simp [Ctx.ofParams]) (by simp [Inits.ofParams])
+  unfold runDropImpl
+  apply good_runIn
+  refine (Triple.bind (eval_safe hH body hbody) fun _ => Triple.intro fun hr =>
+    Triple.bind (drop_safe hH hr) fun _ =>
+      (takeSlot_safe (T := .struct sid) (by simp [Ctx.ofParams]) h0).weaken (fun _ h => h)
+        fun _ _ h => h.1) _ tr (inv_ofParams (ValTys.cons hself ValTys.nil))
+
+theorem dropAll_safe (hH : HSafe P H) :
+    ∀ {vs : List Val} {Ts : List Ty} (tr : Trace), ValTys P vs Ts →
+      GoodV (fun _ => True) (dropAll H vs tr)
+  | [], _, _, _ => trivial
+  | v :: vs, Ts, tr, h => by
+    cases Ts with
+    | nil => cases h.1
+    | cons T Ts =>
+      have hv : ValTy P v T := h.2 0 v T rfl rfl
+      have hvs : ValTys P vs Ts := ⟨by simpa using h.1, fun i w U h1 h2 => h.2 (i + 1) w U h1 h2⟩
+      simp only [dropAll]
+      have := hH.drop v T tr hv
+      revert this
+      cases H.drop v tr with
+      | ok _ tr' => exact fun _ => dropAll_safe hH tr' hvs
+      | panic _ => intro; trivial
+      | timeout _ => intro; trivial
+      | stuck => intro h; exact h
+
+/-! ## The handlers are safe, for any fuel -/
+
+theorem outOfFuel_safe : HSafe P Handlers.outOfFuel := by
+  constructor
+  · intro _ _ _ _ _ _; trivial
+  · intro v T tr hv
+    cases hv <;> trivial
+
+theorem handlers_safe (hwt : WTProgram P) : ∀ n, HSafe P (handlers P n)
+  | 0 => outOfFuel_safe
+  | n + 1 => by
+    have ih := handlers_safe hwt n
+    constructor
+    · intro f d vs tr hf hvs
+      show GoodV _ ((match P.fns[f]? with
+          | some d => runFn (handlers P n) d vs
+          | none => fun _ => .stuck) tr)
+      rw [hf]
+      exact runFn_safe ih (hwt.fns d (List.mem_of_getElem? hf)) hvs
+    · intro v T tr hv
+      show GoodV _ (dropGlue (handlers P n) (fun sid =>
+        (P.structs[sid]?.bind (·.dropImpl)).map (runDropImpl (handlers P n))) v tr)
+      cases hv with
+      | int => trivial
+      | bool => trivial
+      | unit => trivial
+      | box hv => exact ih.drop _ _ tr hv
+      | @struct sid fs d hd hlen hfs =>
+        simp only [dropGlue, hd, Option.bind_some]
+        cases hdi : d.dropImpl with
+        | none => exact dropAll_safe ih tr ⟨hlen, hfs⟩
+        | some body =>
+          simp only [Option.map_some]
+          have := runDropImpl_safe (tr := tr) ih (hwt.drops sid d body hd hdi)
+            (ValTy.struct hd hlen hfs)
+          revert this
+          cases runDropImpl (handlers P n) body (.struct sid fs) tr with
+          | ok v tr' =>
+            intro hv
+            cases hv with
+            | struct hd' hlen' hfs' =>
+              rw [hd] at hd'; cases hd'
+              exact dropAll_safe ih tr' ⟨hlen', hfs'⟩
+          | panic _ => intro; trivial
+          | timeout _ => intro; trivial
+          | stuck => intro h; exact h
+
 end RustSpec.SafetyProof
+
+namespace RustSpec.Theorems
+open RustSpec RustSpec.SafetyProof
+
+theorem safety : Statements.Safety := by
+  intro P hwt n
+  obtain ⟨d, hd, hparams, _⟩ := hwt.main
+  have := (handlers_safe hwt n).call P.main d [] [] hd (by rw [hparams]; exact ValTys.nil)
+  unfold Core.run
+  revert this
+  cases (Core.handlers P n).call P.main [] [] with
+  | ok _ _ => intro; simp [Res.obs]
+  | panic _ => intro; simp [Res.obs]
+  | timeout _ => intro; simp [Res.obs]
+  | stuck => intro h; exact h.elim
+
+end RustSpec.Theorems
