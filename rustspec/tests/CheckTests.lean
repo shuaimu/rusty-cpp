@@ -170,6 +170,7 @@ def runAll : IO Unit := do
   for (name, expect, P) in cases do
     if !(← report name expect P) then fails := fails + 1
   IO.println s!"{cases.length} cases, {fails} failures"
+  if fails > 0 then throw (IO.userError s!"{fails} test failures")
 
 #eval runAll
 
@@ -220,5 +221,21 @@ def time (name : String) (P : Program) : IO Unit := do
   for k in [22, 300, 1000] do time s!"{k} nested ifs" (nestedIfsProg k)
   for k in [300, 1000] do time s!"{k} nested lets and {k} assignments" (manyLets k)
   for k in [100, 300] do time s!"{k} live structs and {k} ifs" (wideIfs k)
+
+/-! ## Why the checker does not keep the spec's `Inits` functions -/
+
+/-- The spec's `Inits` after `k` sequential `if`s that change nothing: each `if`
+gives `I₁.both I₂`, both built from the state before it, so one lookup
+evaluates the state before the first `if` `2^k` times. -/
+def afterIfs : Nat → Inits → Inits
+  | 0, I => I
+  | k + 1, I => afterIfs k ((I.set 99 true).both (I.set 98 true))
+
+#eval show IO Unit from do
+  for k in [12, 16, 20] do
+    let t0 ← IO.monoMsNow
+    let b ← IO.lazyPure fun _ => afterIfs k ((Inits.ofParams []).set 0 true) 0
+    let t1 ← IO.monoMsNow
+    IO.println s!"spec Inits, one lookup after {k} ifs: {b} {t1 - t0} ms"
 
 end CheckTests
