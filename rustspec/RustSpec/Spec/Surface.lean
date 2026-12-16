@@ -24,7 +24,8 @@ deriving Repr, DecidableEq
 
 mutual
 inductive SExpr
-  /-- An integer literal, with the `-` written directly before it if any. -/
+  /-- An integer literal. `neg` is set if it is the operand of a minus, as in `-5`.
+  That is the only way to write the smallest `i32`: 2147483648 alone is too large. -/
   | int (neg : Bool) (n : Nat) (suffix : Option IntTy)
   | bool (b : Bool) | unit
   | place (p : SPlace)

@@ -7,7 +7,8 @@ import RustSpec.Spec.Flat
 SPEC FILE. Frozen: see docs/milestone-1.md, "Changing the spec".
 
 Each statement takes the compiler pass as a parameter, so it cannot depend on how
-the pass works. `RustSpec/Theorems.lean` proves each one for the real pass.
+the pass works. `RustSpec/Proofs/` and `RustSpec/Compile.lean` prove each one for the
+real pass, and `scripts/Gate.lean` checks that they prove exactly these.
 -/
 namespace RustSpec.Statements
 open RustSpec
@@ -28,7 +29,7 @@ def CheckComplete (check : Core.Program → Bool) : Prop :=
 /-- A well-formed program never has undefined behaviour. -/
 def Safety : Prop := ∀ P, Core.WTProgram P → ∀ n, Core.run n P ≠ .stuck
 
-/-- More fuel does not change a finished run. -/
+/-- More fuel does not change a run that finished, that is, did not run out of fuel. -/
 def FuelMono : Prop := ∀ P n, (∀ tr, Core.run n P ≠ .timeout tr) → Core.run n P ≠ .stuck →
   Core.run (n + 1) P = Core.run n P
 
@@ -42,7 +43,8 @@ def FlatCorrect (flatten : Drops.Program → Flat.Program) : Prop :=
 
 /-- The whole compiler, from syntax tree to Flat: if it accepts a program, then
 the rules give that program one meaning, and the output behaves exactly like it,
-without undefined behaviour. -/
+without undefined behaviour. (That there is only one meaning already follows from
+`ElabCorrect`; it is repeated here so that this statement can be read alone.) -/
 def CompilerCorrect (compile : Surface.SProgram → Option Flat.Program) : Prop :=
   ∀ s F, compile s = some F → ∃ P, Surface.ElabProg s P ∧ (∀ Q, Surface.ElabProg s Q → Q = P) ∧
     ∀ n, Flat.run n F = Core.run n P ∧ Core.run n P ≠ .stuck

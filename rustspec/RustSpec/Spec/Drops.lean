@@ -162,6 +162,8 @@ def endParams : Nat → M Env Unit
   | 0 => pure ()
   | n + 1 => do endClean n; endParams n
 
+/-- Run a function. Every drop flag starts as `false`, also those of the parameters:
+the lowered body sets them itself. -/
 def runFn (H : Handlers) (d : FnDef) (vs : List Val) : Trace → Res Val :=
   if vs.length = d.nparams then
     M.runIn (do let r ← eval H d.body; onEnv (endParams d.nparams); pure r)
