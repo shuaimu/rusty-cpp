@@ -50,6 +50,11 @@ inductive SBlock
 end
 deriving instance Repr for SExpr, SFields, SArgs, SBlock
 
+/-- Expressions that may stand as a statement without a `;`. -/
+def SExpr.isBlockLike : SExpr → Bool
+  | .ite _ _ _ | .ifOnly _ _ | .block _ => true
+  | _ => false
+
 structure SParam where
   mutable : Bool
   name : String

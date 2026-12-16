@@ -324,11 +324,13 @@ theorem elabB_sound {G : Globals} :
   | .stmt false s rest, Δ, exp, c, T, h => by
     simp only [elabB] at h
     split at h <;> try contradiction
+    next hb =>
+    split at h <;> try contradiction
     next c' hs =>
     split at h <;> try contradiction
     next cr T' hr =>
     cases h
-    exact .stmtNoSemi (elabE_sound s hs) (elabB_sound rest hr)
+    exact .stmtNoSemi hb (elabE_sound s hs) (elabB_sound rest hr)
   | .letS m x none s rest, Δ, exp, c, T, h => by
     simp only [elabB] at h
     split at h <;> try contradiction
@@ -450,7 +452,7 @@ theorem elabB_complete {G : Globals} :
     | stmt hs hr => simp [elabB, elabE_complete s hs, elabB_complete rest hr]
   | .stmt false s rest, Δ, exp, c, T, h => by
     cases h with
-    | stmtNoSemi hs hr => simp [elabB, elabE_complete s hs, elabB_complete rest hr]
+    | stmtNoSemi hb hs hr => simp [elabB, hb, elabE_complete s hs, elabB_complete rest hr]
   | .letS m x none s rest, Δ, exp, c, T, h => by
     cases h with
     | letS hx hs hr => simp [elabB, hx, elabE_complete s hs, elabB_complete rest hr]
