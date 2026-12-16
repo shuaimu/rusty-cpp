@@ -1,5 +1,9 @@
 name = "rustspec"
-defaultTargets = ["RustSpec"]
+defaultTargets = ["RustSpec", "rustspec"]
 
 [[lean_lib]]
 name = "RustSpec"
+
+[[lean_exe]]
+name = "rustspec"
+root = "Main"
