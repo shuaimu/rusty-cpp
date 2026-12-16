@@ -88,12 +88,17 @@ class Runner:
     # ---- rustc side
     def rustc(self, src, d):
         """Compile and run; returns (None, errors) if rustc rejects."""
-        f = os.path.join(d, 'p.rs')
-        b = os.path.join(d, 'p.bin')
+        # Every job has its own directory (the cwd, and the directory of -o)
+        # and its own crate name: parallel rustc jobs that share them can swap
+        # their temporary object files, and then a binary runs another program.
+        crate = 'difftest_' + os.path.basename(d)
+        f = os.path.join(d, crate + '.rs')
+        b = os.path.join(d, crate + '.bin')
         with open(f, 'w') as fh:
             fh.write(src)
         try:
-            r = subprocess.run(RUSTC + [f, '-o', b], capture_output=True, text=True, cwd=d,
+            r = subprocess.run(RUSTC + [f, '--crate-name', crate, '-o', b],
+                               capture_output=True, text=True, cwd=d,
                                timeout=self.a.timeout_rustc)
         except subprocess.TimeoutExpired:
             return Outcome('hang', None, err='rustc timed out'), None
