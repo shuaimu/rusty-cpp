@@ -1,0 +1,15 @@
+Bug: `/` rounds toward negative infinity
+Knob: div_floor
+Levels: core,drops,flat
+
+--- a/RustSpec/Spec/Basic.lean
++++ b/RustSpec/Spec/Basic.lean
+@@ -165,7 +165,7 @@
+   | .add => checked t (a + b)
+   | .sub => checked t (a - b)
+   | .mul => checked t (a * b)
+-  | .div => if b = 0 then M.panic else checked t (a.tdiv b)
++  | .div => if b = 0 then M.panic else checked t (a.fdiv b)
+   | .rem => if b = 0 then M.panic
+             else if t.inRange (a.tdiv b) then checked t (a.tmod b) else M.panic
+   | .eq => pure (.bool (a == b))

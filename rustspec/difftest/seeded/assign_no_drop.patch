@@ -1,0 +1,16 @@
+Bug: assignment does not drop the old value
+Knob: assign_no_drop
+Levels: core
+
+--- a/RustSpec/Spec/Core.lean
++++ b/RustSpec/Spec/Core.lean
+@@ -90,8 +90,7 @@
+   match (← M.get) p.slot, p.path with
+   | .moved, [] => M.put ((← M.get).set p.slot (.live v))
+   | .live old, path => match old.read path with
+-    | some w => do
+-      M.lift (H.drop w)
++    | some _ => do
+       match old.write path v with
+       | some new => M.put ((← M.get).set p.slot (.live new))
+       | none => M.stuck

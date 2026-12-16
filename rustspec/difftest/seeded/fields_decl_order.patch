@@ -1,0 +1,28 @@
+Bug: struct literal fields are evaluated in declaration order
+Knob: fields_decl_order
+Levels: core
+
+--- a/RustSpec/Spec/Core.lean
++++ b/RustSpec/Spec/Core.lean
+@@ -110,7 +110,9 @@
+       let v ← eval H a
+       let w ← eval H b
+       evalBin op v w
+-  | .mkStruct sid order args => do buildStruct sid order (← evalArgs H args)
++  | .mkStruct sid order args => do
++      let fs ← (List.range order.length).mapM fun i => evalNth H args (order.idxOf i)
++      pure (.struct sid fs)
+   | .boxNew e => do pure (.box (← eval H e))
+   | .call f args => do
+       let vs ← evalArgs H args
+@@ -142,6 +144,10 @@
+       let v ← eval H e
+       let vs ← evalArgs H rest
+       pure (v :: vs)
++def evalNth (H : Handlers) : Args → Nat → M Env Val
++  | .nil, _ => M.stuck
++  | .cons e _, 0 => eval H e
++  | .cons _ rest, n + 1 => evalNth H rest n
+ end
+ 
+ /-- Drop the parameters, last one first. -/

@@ -1,0 +1,15 @@
+Bug: the fields are dropped as they were before the Drop impl changed them
+Knob: drop_impl_changes_lost
+Levels: core,drops,flat
+
+--- a/RustSpec/Spec/Basic.lean
++++ b/RustSpec/Spec/Basic.lean
+@@ -257,7 +257,7 @@
+   | .struct sid fs, tr => match impl sid with
+     | none => dropAll H fs tr
+     | some run => match run (.struct sid fs) tr with
+-      | .ok (.struct _ fs') tr' => dropAll H fs' tr'
++      | .ok (.struct _ _) tr' => dropAll H fs tr'
+       | .ok _ _ => .stuck
+       | .panic tr' => .panic tr'
+       | .timeout tr' => .timeout tr'

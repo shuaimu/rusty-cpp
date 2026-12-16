@@ -1,0 +1,18 @@
+Bug: struct fields are dropped last to first
+Knob: fields_drop_reverse
+Levels: core,drops,flat
+
+--- a/RustSpec/Spec/Basic.lean
++++ b/RustSpec/Spec/Basic.lean
+@@ -255,9 +255,9 @@
+   | .int _ _, tr | .bool _, tr | .unit, tr => .ok () tr
+   | .box v, tr => H.drop v tr
+   | .struct sid fs, tr => match impl sid with
+-    | none => dropAll H fs tr
++    | none => dropAll H fs.reverse tr
+     | some run => match run (.struct sid fs) tr with
+-      | .ok (.struct _ fs') tr' => dropAll H fs' tr'
++      | .ok (.struct _ fs') tr' => dropAll H fs'.reverse tr'
+       | .ok _ _ => .stuck
+       | .panic tr' => .panic tr'
+       | .timeout tr' => .timeout tr'

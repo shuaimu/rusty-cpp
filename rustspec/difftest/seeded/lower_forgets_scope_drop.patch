@@ -1,0 +1,15 @@
+Bug: the drop lowering forgets the drop at the end of a `let` scope
+Knob: lower_forgets_scope_drop
+Levels: drops,flat
+
+--- a/RustSpec/Impl/LowerDrops.lean
++++ b/RustSpec/Impl/LowerDrops.lean
+@@ -34,7 +34,7 @@
+   | .call f args => .call f (lowerArgs args)
+   | .ite c t e => .ite (lowerE c) (lowerE t) (lowerE e)
+   | .letE x _ init body =>
+-      .letE x (lowerE init) (.seq (.setFlag x true) (.after (lowerE body) (dropIfLive x)))
++      .letE x (lowerE init) (.seq (.setFlag x true) (.after (lowerE body) .unit))
+   | .seq a b => .seq (.discard (lowerE a)) (lowerE b)
+   | .assign ⟨x, []⟩ e =>
+       .seq (.store ⟨x, []⟩ (.after (lowerE e) (dropIfLive x))) (.setFlag x true)

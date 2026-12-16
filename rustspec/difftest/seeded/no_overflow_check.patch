@@ -1,0 +1,15 @@
+Bug: arithmetic never overflows
+Knob: no_overflow_check
+Levels: core,drops,flat
+
+--- a/RustSpec/Spec/Basic.lean
++++ b/RustSpec/Spec/Basic.lean
+@@ -150,7 +150,7 @@
+ 
+ /-- An arithmetic result, or the overflow panic (`-C overflow-checks=on`). -/
+ def checked (t : IntTy) (i : Int) : M σ Val :=
+-  if t.inRange i then pure (.int t i) else M.panic
++  pure (.int t i)
+ 
+ def evalUn : UnOp → Val → M σ Val
+   | .neg, .int t i => if t.signed then checked t (-i) else M.stuck

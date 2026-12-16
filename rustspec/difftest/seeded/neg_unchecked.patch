@@ -1,0 +1,15 @@
+Bug: `-MIN` does not panic
+Knob: neg_unchecked
+Levels: core,drops,flat
+
+--- a/RustSpec/Spec/Basic.lean
++++ b/RustSpec/Spec/Basic.lean
+@@ -153,7 +153,7 @@
+   if t.inRange i then pure (.int t i) else M.panic
+ 
+ def evalUn : UnOp → Val → M σ Val
+-  | .neg, .int t i => if t.signed then checked t (-i) else M.stuck
++  | .neg, .int t i => if t.signed then pure (.int t (-i)) else M.stuck
+   | .not, .bool b => pure (.bool !b)
+   | _, _ => M.stuck
+ 

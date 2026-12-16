@@ -660,11 +660,20 @@ BUGS = {
     'and_no_short_circuit': 'Core',       # && always evaluates its right side
     'or_no_short_circuit': 'Core',        # || always evaluates its right side
     'stmt_value_not_dropped': 'Core',     # the value of `e;` is not dropped
+    # in the drop lowering (Impl/LowerDrops.lean): the sanitizer finds the leak
+    'lower_forgets_param_drop': 'Lower',  # parameter 0 is never dropped
+    'lower_forgets_scope_drop': 'Lower',  # a `let` variable is never dropped
+    'lower_forgets_field_assign_drop': 'Lower',  # `p.f = e` forgets the old field
 }
 
 
 def bug_levels(name):
-    return ('core',) if BUGS[name] == 'Core' else ('core', 'drops', 'flat')
+    return {'Core': ('core',), 'Basic': ('core', 'drops', 'flat'),
+            'Lower': ('drops', 'flat')}[BUGS[name]]
+
+
+def needs_drop(v):
+    return v[0] in ('struct', 'box')
 
 
 class Machine:
@@ -773,8 +782,18 @@ class Machine:
         r = self.eval(n - 1, env, body)
         order = range(len(ps)) if 'params_first_to_last' in self.bugs else reversed(range(len(ps)))
         for x in order:
-            self.end_scope(n - 1, env, x)
+            if x == 0 and 'lower_forgets_param_drop' in self.bugs:
+                self.end_clean(env, x)
+            else:
+                self.end_scope(n - 1, env, x)
         return r
+
+    def end_clean(self, env, x):
+        """Drops.endClean: the scope ends with nothing left to drop."""
+        s = env.get(x)
+        if s is None or (s != 'moved' and needs_drop(s[1])):
+            raise Stuck()
+        del env[x]
 
     def drop(self, n, v):
         if n == 0:
@@ -845,7 +864,10 @@ class Machine:
         w = self.read(old, path)
         if w is None:
             raise Stuck()
-        if 'assign_no_drop' not in self.bugs:
+        if path and 'lower_forgets_field_assign_drop' in self.bugs:
+            if needs_drop(w):
+                raise Stuck()
+        elif 'assign_no_drop' not in self.bugs:
             self.drop(H, w)
         new = self.write(old, path, v)
         if new is None:
@@ -942,7 +964,10 @@ class Machine:
                 raise Stuck()
             env[x] = ('live', v)
             r = self.eval(H, env, body)
-            self.end_scope(H, env, x)
+            if 'lower_forgets_scope_drop' in self.bugs:
+                self.end_clean(env, x)
+            else:
+                self.end_scope(H, env, x)
             return r
         if k == 'seq':
             v = self.eval(H, env, e[1])
@@ -958,8 +983,6 @@ class Machine:
                     if w is None:
                         raise Stuck()
                     self.drop(H, w)
-                    hole = self.write(s[1], path, ('hole',)) if path else None
-                    env[slot] = ('live', hole) if path else 'moved'
                 v = self.eval(H, env, rhs)
                 s = env.get(slot)
                 if s == 'moved' and path == ():

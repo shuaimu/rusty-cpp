@@ -1,0 +1,20 @@
+Bug: `||` always evaluates its right side
+Knob: or_no_short_circuit
+Levels: core
+
+--- a/RustSpec/Spec/Core.lean
++++ b/RustSpec/Spec/Core.lean
+@@ -115,6 +115,13 @@
+   | .call f args => do
+       let vs ← evalArgs H args
+       M.lift (H.call f vs)
++  | .ite c (.bool true) e => do
++      let cv ← eval H c
++      let ev ← eval H e
++      match cv with
++      | .bool true => pure (.bool true)
++      | .bool false => pure ev
++      | _ => M.stuck
+   | .ite c t e => do
+       match ← eval H c with
+       | .bool true => eval H t
