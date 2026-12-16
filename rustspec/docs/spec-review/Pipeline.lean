@@ -255,6 +255,20 @@ def pipe (s : SProgram) : String :=
 #guard pipe [.struct "S" [("a", .int .i32)],
   main [.l false "S" none (n 5), .l false "t" none (lit "S" [("a", x "S")]), .s (pr (pl (dot (pv "t") "a")))]]
   = "exit 0   out: 5"
+-- g01..g09: struct literal and item errors   rustc: E0063 E0560 E0062 E0428 E0124 E0415 E0425 E0317 E0119
+#guard pipe [.struct "S" [("a", .int .i32), ("b", .int .i32)], main [.l false "s" none (lit "S" [("a", n 1)])]]
+  = "REJECTED by elaborate"
+#guard pipe [.struct "S" [("a", .int .i32)], main [.l false "s" none (lit "S" [("a", n 1), ("c", n 2)])]]
+  = "REJECTED by elaborate"
+#guard pipe [.struct "S" [("a", .int .i32)], main [.l false "s" none (lit "S" [("a", n 1), ("a", n 2)])]]
+  = "REJECTED by elaborate"
+#guard pipe [fn "f" [] .unit [], fn "f" [] .unit [], main []] = "REJECTED by elaborate"
+#guard pipe [.struct "S" [("a", .int .i32), ("a", .int .i32)], main []] = "REJECTED by elaborate"
+#guard pipe [fn "f" [(false, "a", .int .i32), (false, "a", .int .i32)] .unit [], main []] = "REJECTED by elaborate"
+#guard pipe [fn "f" [(false, "a", .named "T")] .unit [], main []] = "REJECTED by elaborate"
+#guard pipe [main [.l false "x" none (.ifOnly (.bool true) (blk [] (n 5)))]] = "REJECTED by elaborate"
+#guard pipe [.struct "S" [], .dropImpl "S" .nil, .dropImpl "S" .nil, main []] = "REJECTED by elaborate"
+
 -- x09: `struct u8 { .. }` is accepted by rustc, rejected by `reserved` (allowed)
 #guard pipe [.struct "u8" [("a", .int .i32)], main []] = "REJECTED by elaborate"
 

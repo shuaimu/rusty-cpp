@@ -47,4 +47,25 @@ def mainLeaksF : Flat.Program :=
 -- Left alone by spec change 2: `WTProgram` makes `main` return `()`, and the
 -- statements only ever run the output of a well-formed Core program.
 
+/-! ## Not expressible in Drops: drop every field, then forget the shell
+
+A struct whose fields have all been dropped still `needsDrop`, and dropping it reaches
+the holes. Not needed in milestone 1 (assignment refills the field it drops); partial
+moves will need it. -/
+def shellD : Drops.Program :=
+  { dropImpls := [none], fns := [⟨0, .letE 0 (.mkStruct 0 [0] (.cons (.boxNew (.int .i32 1)) .nil))
+      (.seq (.drop ⟨0, [.field 0]⟩) (.drop ⟨0, []⟩))⟩], main := 0 }
+#guard Drops.run 5 shellD == .stuck
+
+/-! ## `DropsCorrect` covers ill-typed Core programs
+
+`let x: i32 = E {};` with `E: Drop` printing 42 is ill-typed, but `Core.run` is not
+stuck, so `DropsCorrect` requires the lowering to drop it, whatever `letE` says. -/
+def illTyped : Core.Program :=
+  ⟨[⟨[], some (.seq (.print (.int .i32 42)) .unit)⟩],
+   [⟨[], .unit, .letE 0 (.int .i32) (.mkStruct 0 [] .nil) .unit⟩], 0⟩
+#guard Core.run 5 illTyped == .done [.int 42]
+#guard !checkProgram illTyped
+#guard Drops.run 5 (lowerDrops illTyped) == .done [.int 42]
+
 end W8
