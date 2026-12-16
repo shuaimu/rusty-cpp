@@ -10,6 +10,7 @@ theorem gate_fuelMono : Statements.FuelMono := Theorems.fuelMono
 theorem gate_drops : Statements.DropsCorrect lowerDrops := Theorems.dropsCorrect
 theorem gate_flat : Statements.FlatCorrect flatten := Theorems.flatCorrect
 theorem gate_compiler : Statements.CompilerCorrect compile := Theorems.compilerCorrect
+theorem gate_compilerComplete : Statements.CompilerComplete compile := Theorems.compilerComplete
 
 #print axioms gate_elab
 #print axioms gate_checkSound
@@ -19,3 +20,4 @@ theorem gate_compiler : Statements.CompilerCorrect compile := Theorems.compilerC
 #print axioms gate_drops
 #print axioms gate_flat
 #print axioms gate_compiler
+#print axioms gate_compilerComplete

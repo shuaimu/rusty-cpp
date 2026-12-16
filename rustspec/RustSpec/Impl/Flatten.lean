@@ -108,7 +108,6 @@ def base (d : Drops.FnDef) : Nat := max d.nparams (slotBound d.body)
 /-- The body's value goes to the first temporary and is moved out on return. -/
 def fn (d : Drops.FnDef) : Flat.FnDef where
   nparams := d.nparams
-  slots := base d + 1 + size d.body
   body := expr d.body (base d) (base d + 1)
   ret := .move (base d)
 

@@ -1127,19 +1127,25 @@ theorem runFn_sim {HD HF : Handlers} (hH : HAgree HD HF) (d : Drops.FnDef) (vs :
         have hep : Drops.endParams d.nparams fd1.env tr1 ≠ .stuck := by
           intro h; rw [h] at hns; exact hns rfl
         obtain ⟨⟨ρ', hρ'⟩, hcl⟩ := endParams_ok _ _ _ hep
-        have hac := allClean_ok (base d + 1 + size d.body) (ff1.env.set (base d) .moved) tr1
-          (fun y hy => ?_)
-        · simp only [bind_apply, onEnv_apply, hρ', Flat.operand, takeSlot_live hp.hdst, pure_apply,
-            hac]
-        by_cases hyb : y = base d
-        · subst hyb; rw [set_eq]; exact clean_moved
-        · rw [set_ne hyb]
-          by_cases hlt : y < base d
-          · rw [hp.agree.2 y hlt]
-            by_cases hyp : y < d.nparams
-            · exact hcl y hyp
-            · rw [hp.absent y (ofArgs_absent (by omega))]; exact clean_absent
-          · exact hp.clean y (by omega) (by omega)
+        -- Every slot is clean, so the leak check passes whatever its bound.
+        have hclean : ∀ y, Clean ((ff1.env.set (base d) .moved) y) := by
+          intro y
+          by_cases hyb : y = base d
+          · subst hyb; rw [set_eq]; exact clean_moved
+          · rw [set_ne hyb]
+            by_cases hlt : y < base d
+            · rw [hp.agree.2 y hlt]
+              by_cases hyp : y < d.nparams
+              · exact hcl y hyp
+              · rw [hp.absent y (ofArgs_absent (by omega))]; exact clean_absent
+            · by_cases hhi : y < base d + 1 + size d.body
+              · exact hp.clean y (by omega) hhi
+              · rw [hp.fresh y (by omega)]; exact clean_absent
+        have hac : ∀ n, Flat.allClean n (ff1.env.set (base d) .moved) tr1 =
+            .ok ((), ff1.env.set (base d) .moved) tr1 := fun n =>
+          allClean_ok n _ tr1 (fun y _ => hclean y)
+        simp only [bind_apply, onEnv_apply, hρ', Flat.operand, takeSlot_live hp.hdst, pure_apply,
+          hac]
       | _ => intro _ hsim; exact hsim.elim
     | panic t =>
       cases Flat.exec HF (expr d.body (base d) (base d + 1)) ⟨Env.ofArgs vs, fun _ => false⟩ tr <;>

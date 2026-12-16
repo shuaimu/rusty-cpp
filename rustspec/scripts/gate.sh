@@ -28,7 +28,7 @@ out=$(lake env lean scripts/Gate.lean 2>&1); rc=$?
 [ $rc = 0 ] && ok "theorems match the frozen statements" || { bad "Gate.lean"; echo "$out" | head -30; }
 n_ax=$(grep -cE "depends on axioms|does not depend on any axioms" <<< "$out")
 other=$(tr '\n' ' ' <<< "$out" | grep -oE 'depends on axioms: \[[^]]*\]' | grep -oE '\[[^]]*\]' | tr -d '[],' | tr -s ' ' '\n' | grep -vxE 'propext|Classical.choice|Quot.sound|' | sort -u)
-[ "$n_ax" = 8 ] && [ -z "$other" ] && ok "only standard axioms" || bad "axioms: $n_ax of 8 reported; unexpected: $other"
+[ "$n_ax" = 9 ] && [ -z "$other" ] && ok "only standard axioms" || bad "axioms: $n_ax of 9 reported; unexpected: $other"
 
 if [ -x difftest/run.sh ]; then
   if [ "${1:-}" = --quick ]; then difftest/run.sh --quick; else difftest/run.sh; fi

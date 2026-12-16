@@ -37,12 +37,38 @@ inductive Stmt
   | print (o : Operand)
 deriving Repr
 
+/-! The variables a function can touch are those below its `bound`. It is computed
+here, not stated by the compiler, because the leak check at the end depends on it. -/
+
+def Operand.bound : Operand → Nat
+  | .copy p => p.slot + 1
+  | .move x => x + 1
+  | _ => 0
+
+def Rvalue.bound : Rvalue → Nat
+  | .use o | .un _ o | .boxNew o => o.bound
+  | .bin _ a b => max a.bound b.bound
+  | .mkStruct _ _ args => args.foldr (fun o n => max o.bound n) 0
+
+def Stmt.bound : Stmt → Nat
+  | .skip | .setFlag _ _ => 0
+  | .seq a b => max a.bound b.bound
+  | .letS x r => max (x + 1) r.bound
+  | .call x _ args => max (x + 1) (args.foldr (fun o n => max o.bound n) 0)
+  | .dead x => x + 1
+  | .store p o => max (p.slot + 1) o.bound
+  | .drop p => p.slot + 1
+  | .ifFlag _ s => s.bound
+  | .ite c t e => max c.bound (max t.bound e.bound)
+  | .print o => o.bound
+
 structure FnDef where
   nparams : Nat
-  slots : Nat              -- every variable is below this number
   body : Stmt
   ret : Operand
 deriving Repr
+
+def FnDef.bound (d : FnDef) : Nat := max d.nparams (max d.body.bound d.ret.bound)
 
 structure Program where
   dropImpls : List (Option FnDef)
@@ -111,7 +137,7 @@ def runFn (H : Handlers) (d : FnDef) (vs : List Val) : Trace → Res Val :=
     M.runIn (do
       exec H d.body
       let r ← onEnv (operand d.ret)
-      onEnv (allClean d.slots)
+      onEnv (allClean d.bound)
       pure r) ⟨Env.ofArgs vs, fun _ => false⟩
   else fun _ => .stuck
 

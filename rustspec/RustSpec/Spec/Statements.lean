@@ -47,4 +47,9 @@ def CompilerCorrect (compile : Surface.SProgram → Option Flat.Program) : Prop 
   ∀ s F, compile s = some F → ∃ P, Surface.ElabProg s P ∧ (∀ Q, Surface.ElabProg s Q → Q = P) ∧
     ∀ n, Flat.run n F = Core.run n P ∧ Core.run n P ≠ .stuck
 
+/-- And it accepts every program that has a meaning and is well formed. Without
+this, a compiler that rejects everything would do. -/
+def CompilerComplete (compile : Surface.SProgram → Option Flat.Program) : Prop :=
+  ∀ s P, Surface.ElabProg s P → Core.WTProgram P → (compile s).isSome = true
+
 end RustSpec.Statements
