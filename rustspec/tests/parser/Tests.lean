@@ -532,6 +532,64 @@ def rejectCases : List (String × String) := [
   (wrapMain "loop_(1); while_ = for_;", "ERR-NONE")
 ]
 
+/-! ## Names that are not identifiers
+
+The spec takes names as strings, so only the parser makes sure that each is a
+real Rust identifier. Every keyword of edition 2021 (strict and reserved, from
+the Rust Reference; this list is independent of the parser's) and every raw
+identifier must be refused in every place where a name is written. -/
+
+def rustKeywords2021 : List String :=
+  ["as", "break", "const", "continue", "crate", "else", "enum", "extern", "false", "fn", "for",
+   "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return",
+   "self", "Self", "static", "struct", "super", "trait", "true", "type", "unsafe", "use",
+   "where", "while", "async", "await", "dyn",
+   "abstract", "become", "box", "do", "final", "macro", "override", "priv", "typeof",
+   "unsized", "virtual", "yield", "try"]
+
+/-- Programs that write `k` where a name belongs, tagged with the kind of place:
+`n` a name, `t` a type, `e` an expression. -/
+def namePositions (k : String) : List (Char × String) := [
+  ('n', s!"fn main() \{ let {k} = 1; }"),
+  ('n', s!"fn main() \{ let mut {k} = 1; }"),
+  ('n', s!"fn main() \{ let {k}: i32 = 1; }"),
+  ('n', s!"fn f({k}: i32) \{}"),
+  ('n', s!"fn f(mut {k}: i32) \{}"),
+  ('n', s!"fn f(a: i32, {k}: i32) \{}"),
+  ('n', s!"fn {k}() \{}"),
+  ('n', s!"struct {k} \{}"),
+  ('n', s!"struct S \{ {k}: i32 }"),
+  ('n', s!"struct S \{ a: i32, {k}: i32 }"),
+  ('n', s!"impl Drop for {k} \{ fn drop(&mut self) \{} }"),
+  ('t', s!"fn main() \{ let x: {k} = 1; }"),
+  ('t', s!"fn main() \{ let x: Box<{k}> = 1; }"),
+  ('t', s!"fn f(x: {k}) \{}"),
+  ('t', s!"fn f() -> {k} \{}"),
+  ('n', s!"fn main() \{ let s = S \{ {k}: 1 }; }"),
+  ('n', s!"fn main() \{ let s = S \{ {k} }; }"),
+  ('n', s!"fn main() \{ let s = {k} \{ a: 1 }; }"),
+  ('n', s!"fn main() \{ let y = x.{k}; }"),
+  ('n', s!"fn main() \{ x.{k} = 1; }"),
+  ('n', s!"fn main() \{ {k}(1); }"),
+  ('e', s!"fn main() \{ {k} = 1; }"),
+  ('e', s!"fn main() \{ let y = {k} + 1; }"),
+  ('n', s!"impl Drop for S \{ fn drop(&mut self) \{ let {k} = 1; } }"),
+  ('n', s!"impl Drop for S \{ fn drop(&mut self) \{ self.{k} = 1; } }")]
+
+/-- `true` and `false` are expressions, so only their use as a name is wrong. -/
+def nameRejects : List String :=
+  (rustKeywords2021 ++ ["r#x", "r#true", "r#self", "r #x", "_"]).flatMap fun k =>
+    (namePositions k).filterMap fun (kind, p) =>
+      if kind == 'e' && (k == "true" || k == "false") then none else some p
+
+/-- The same places with ordinary names, which must be accepted (a name that
+is a type in Rust is not used as a type). -/
+def nameAccepts : List String :=
+  ["x", "_x", "x_", "__", "r", "raw", "safe", "u8", "i32", "Drop", "Some", "println", "new",
+   "selfie", "trueish", "r_x", "fn_"].flatMap fun k =>
+    (namePositions k).filterMap fun (kind, p) =>
+      if kind == 't' && ["u8", "i32", "Drop"].contains k then none else some p
+
 /-! ## Random trees for the round trip
 
 Only canonical trees: what the parser can produce (see `RustSpec/Impl/Print.lean`). -/
@@ -697,6 +755,14 @@ def runUnit (rounds : Nat) : IO UInt32 := do
       | .error err =>
         check (want == "ERR-ANY" || (err.splitOn want).length > 1)
           s!"reject `{src}`: message `{err}` lacks `{want}`"
+    for src in nameRejects do
+      match parseProgram src with
+      | .ok p => check false s!"name `{src}`: accepted as {repr p}"
+      | .error _ => check true ""
+    for src in nameAccepts do
+      match parseProgram src with
+      | .ok _ => check true ""
+      | .error err => check false s!"name `{src}`: refused: {err}"
     -- random round trip
     let mut g := mkStdGen 2026
     for i in [0:rounds] do
@@ -712,7 +778,7 @@ def runUnit (rounds : Nat) : IO UInt32 := do
   for m in f.msgs do IO.eprintln s!"FAIL {m}"
   IO.println s!"parser unit tests: {f.count - f.msgs.size} of {f.count} checks passed \
     ({exprCases.length} expressions, {blockCases.length} blocks, {treeCases.length} trees, \
-    {rejectCases.length} rejects, {rounds} random round trips)"
+    {rejectCases.length} rejects, {nameRejects.length} non-names, {rounds} random round trips)"
   return if f.msgs.isEmpty then 0 else 1
 
 /-! ## Random programs with known output, for rustc -/

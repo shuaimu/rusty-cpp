@@ -3,6 +3,7 @@
 #
 #   tests/parser/run.sh          everything
 #   tests/parser/run.sh --quick  fewer random trees and programs
+#   KEEP=1 tests/parser/run.sh   keep the work directory
 #
 # 1. Unit tests in Lean: expected trees, rejected sources, parse (print p) = p
 #    on random trees.
@@ -27,7 +28,7 @@ fail=0
 ok()  { echo "PASS  $1"; }
 bad() { echo "FAIL  $1"; fail=1; }
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+if [ -n "${KEEP:-}" ]; then echo "work directory: $work"; else trap 'rm -rf "$work"' EXIT; fi
 
 if lake build > "$work/build.log" 2>&1; then ok "lake build"
 else bad "lake build"; grep -v '^trace' "$work/build.log" | tail -20; exit 1; fi
@@ -53,10 +54,13 @@ if ! $RUSTC --version > /dev/null 2>&1; then
   exit 1
 fi
 
-# sig SRC PREFIX: write PREFIX.sig, the compile status, exit status and output
+# sig SRC PREFIX: write PREFIX.sig, the compile status, exit status and output.
+# The crate name must differ between jobs: rustc names its temporary object
+# files after it, and parallel jobs in one directory would mix them up.
 sig() {
+  local crate; crate=t_$(basename "$2" | tr -c 'A-Za-z0-9_\n' '_')
   if $RUSTC --edition 2021 -C panic=abort -C overflow-checks=on --cap-lints allow \
-       --crate-name t "$1" -o "$2.bin" > "$2.log" 2>&1; then
+       --crate-name "$crate" "$1" -o "$2.bin" > "$2.log" 2>&1; then
     ( "$2.bin" > "$2.out" ) 2> /dev/null  # quiet about a panic's abort
     { echo "exit $?"; cat "$2.out"; } > "$2.sig"
     rm -f "$2.bin"
