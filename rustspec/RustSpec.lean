@@ -7,3 +7,4 @@ import RustSpec.Spec.Drops
 import RustSpec.Spec.Flat
 import RustSpec.Spec.Statements
 import RustSpec.Impl.Check
+import RustSpec.Proofs.Check
