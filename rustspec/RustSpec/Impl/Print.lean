@@ -110,11 +110,17 @@ def argsIsNil : SArgs → Bool
 def wrapBlock (ind : Nat) (isNil : Bool) (body : String) : String :=
   if isNil then "{}" else "{\n" ++ body ++ indent ind ++ "}"
 
+/-- Does the explicit form put this expression in parentheses by itself? -/
+def explicitParens : SExpr → Bool
+  | .un .. | .bin .. | .assign .. | .int true .. => true
+  | .place p => !isVar p
+  | _ => false
+
 /-- A statement or tail expression: parenthesized if it starts with a
 block-like expression without being one (`({1} - 1)`), or always in explicit
 form. -/
 def stmtParens (x : Bool) (e : SExpr) : Bool :=
-  x || (!isBlockLike e && startsBlockLike e)
+  if x then !explicitParens e else !isBlockLike e && startsBlockLike e
 
 mutual
 /-- `x`: explicit form; `ind`: indentation; `ns`: inside an `if` condition, so a
