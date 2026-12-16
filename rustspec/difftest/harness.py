@@ -18,8 +18,18 @@ Verdicts:
   tests/reject                     rustc rejects it and every level exits 2.
   tests/unsupported                rustc accepts it and every level exits 2.
 
+A binary that overflows its stack also exits with SIGABRT; it is told apart by
+"has overflowed its stack" on stderr, counted on its own line, and never taken
+as agreement with a panic (the interpreters model no stack).
+
+Engines: the `rustspec` executable (default: .lake/build/bin/rustspec or
+$RUSTSPEC); --standin, difftest/standin/rustspec, a Python transcription of the
+spec with switchable bugs; --engine lean, difftest/lean/Driver.lean, which runs
+the real passes on syntax trees from difftest/rsast.py (so the parser it tests
+is rsast.py, not RustSpec/Impl/Parser.lean).
+
 Failures are shrunk and saved to difftest/failures/ (git-ignored).
-Exit status 0 only if nothing failed.
+Exit status 0 only if nothing failed, 2 if the engine or rustc is missing.
 """
 import argparse
 import concurrent.futures as cf
@@ -289,9 +299,10 @@ def signature(case):
     return {(lv, cat) for lv, cat, _ in case.fails}
 
 
-def shrink(R, case, budget_s):
+def shrink(R, case, budget_s, width=1):
     """Greedy reduction on the syntax tree; keeps a candidate if it still fails
-    with one of the original (level, category) pairs."""
+    with one of the original (level, category) pairs. Tries `width` candidates
+    at a time, in parallel, and keeps the first one in order that still fails."""
     try:
         items = rsast.parse_program(case.src)
     except Exception:
@@ -301,27 +312,32 @@ def shrink(R, case, budget_s):
     deadline = time.time() + budget_s
     tries = [0]
 
-    def interesting(its):
+    def interesting(src):
         if time.time() > deadline:
             return False
-        tries[0] += 1
-        src = rsast.print_program(its)
         c = Case(case.kind, case.name, src)
         evaluate(R, c, levels)
         return bool(signature(c) & want)
 
-    import copy
     best = items
     changed = True
-    while changed and time.time() < deadline:
-        changed = False
-        for cand in candidates(best):
-            if time.time() > deadline:
-                break
-            if interesting(cand):
-                best = cand
-                changed = True
-                break
+    with cf.ThreadPoolExecutor(max(1, width)) as pool:
+        while changed and time.time() < deadline:
+            changed = False
+            it = candidates(best)
+            while time.time() < deadline:
+                batch = [c for _, c in zip(range(max(1, width)), it)]
+                if not batch:
+                    break
+                srcs = [rsast.print_program(c) for c in batch]
+                tries[0] += len(batch)
+                if R.a.engine == 'lean':
+                    R.lean_precompute([Case('ok', 'cand', sr) for sr in srcs], 1)
+                hits = list(pool.map(interesting, srcs))
+                if True in hits:
+                    best = batch[hits.index(True)]
+                    changed = True
+                    break
     return rsast.print_program(best), tries[0]
 
 
@@ -364,6 +380,11 @@ def candidates(items):
             subs = ['x']
         elif e.k == 'block' and (e.a[0].stmts):
             subs = ['tailonly']
+            b = e.a[0]
+            if (len(b.stmts) == 1 and b.stmts[0].k == 'let' and b.tail is not None
+                    and b.tail.k == 'place' and b.tail.a[0].k == 'var'
+                    and b.tail.a[0].a[0] == b.stmts[0].a[1]):
+                subs = ['inline'] + subs
         if e.k not in ('int', 'bool', 'unit', 'place'):
             subs += ['0', 'true', 'unit']
         for s in subs:
@@ -381,6 +402,8 @@ def candidates(items):
                 setter(e2.a[2])
             elif s == 'x':
                 setter(e2.a[1])
+            elif s == 'inline':
+                setter(e2.a[0].stmts[0].a[3])
             elif s == 'tailonly':
                 if e2.a[0].tail is None:
                     continue
@@ -443,7 +466,7 @@ def main(argv=None):
                          'real passes (elaborate, checkProgram, lowerDrops, flatten) and rsast.py as the parser')
     ap.add_argument('--lean-project', default=ROOT, help='rustspec project for --engine lean')
     ap.add_argument('--levels', default=','.join(LEVELS))
-    ap.add_argument('--fuel', type=int, default=1000)
+    ap.add_argument('--fuel', type=int, default=100000, help='the default of rustspec run')
     ap.add_argument('--jobs', type=int, default=8)
     ap.add_argument('--tests', action='store_true', help='run tests/ok, tests/reject, tests/unsupported')
     ap.add_argument('--tests-dir', default=os.path.join(ROOT, 'tests'))
@@ -534,9 +557,10 @@ def main(argv=None):
         with open(os.path.join(a.failures, '.gitignore'), 'w') as f:
             f.write('*\n')
         to_shrink = [] if a.no_shrink else [c for c in failed if c.kind in ('valid', 'ok', 'broken')][:a.max_shrink]
+        width = max(1, a.jobs // max(1, len(to_shrink)))
         with cf.ThreadPoolExecutor(a.jobs) as ex:
             res = dict(zip([id(c) for c in to_shrink],
-                           ex.map(lambda c: shrink(R, c, a.shrink_seconds), to_shrink)))
+                           ex.map(lambda c: shrink(R, c, a.shrink_seconds, width), to_shrink)))
         for c in failed:
             sh, tries = res.get(id(c), (None, 0))
             saved.append(save_failure(R, c, sh, tries))

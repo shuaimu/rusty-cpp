@@ -20,7 +20,7 @@ def main(argv):
     if len(argv) < 2 or argv[0] != 'run':
         sys.stderr.write('usage: rustspec run [--level core|drops|flat] [--fuel N] FILE.rs\n')
         return 64
-    level, fuel, path = 'flat', 1000, None
+    level, fuel, path = 'flat', 100000, None
     i = 1
     while i < len(argv):
         if argv[i] == '--level':
