@@ -16,7 +16,7 @@ open RustSpec LowerDrops
 /-! ## The monad, applied to a state and a trace -/
 
 /-- What `bind` does with the result of its first computation. -/
-def _root_.RustSpec.Res.andThen (r : Res (α × σ)) (f : α → σ → Trace → Res (β × τ)) : Res (β × τ) :=
+private def _root_.RustSpec.Res.andThen (r : Res (α × σ)) (f : α → σ → Trace → Res (β × τ)) : Res (β × τ) :=
   match r with
   | .ok (a, s) tr => f a s tr
   | .panic tr => .panic tr
@@ -24,7 +24,7 @@ def _root_.RustSpec.Res.andThen (r : Res (α × σ)) (f : α → σ → Trace �
   | .stuck => .stuck
 
 /-- Change the state of a result. -/
-def _root_.RustSpec.Res.mapS (g : σ → τ) : Res (α × σ) → Res (α × τ)
+private def _root_.RustSpec.Res.mapS (g : σ → τ) : Res (α × σ) → Res (α × τ)
   | .ok (a, s) tr => .ok (a, g s) tr
   | .panic tr => .panic tr
   | .timeout tr => .timeout tr
@@ -386,9 +386,9 @@ structure HR (HC HD : Handlers) : Prop where
 
 /-- Unfold both evaluators, and compute everything that uses no handler and
 needs no case split. `step [h, ..]` also uses the given facts. -/
-syntax "step" : tactic
-syntax "step" "[" Lean.Parser.Tactic.simpLemma,* "]" : tactic
-macro_rules
+local syntax "step" : tactic
+local syntax "step" "[" Lean.Parser.Tactic.simpLemma,* "]" : tactic
+local macro_rules
   | `(tactic| step) => `(tactic| step [])
   | `(tactic| step [$xs,*]) => `(tactic| simp (config := { failIfUnchanged := false }) only [
       bind_app, onEnv_app, setFlag_app, pure_app, get_app, put_app, stuck_app, panic_app,
