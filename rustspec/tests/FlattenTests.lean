@@ -237,6 +237,12 @@ def handwritten : List (String × Program × String) := [
       .print (i32 7), .ifFlag 0 (.drop (pl 0))]))], "done[1, 7]"),
   ("an arm variable that its body does not use, in the highest slot", prog [fd 0 (.letE 0 (eB (i32 2))
       (.matchE (pl 0) (arms [(1, false, [(0, 1)], .drop (pl 0))] none)))], "done[]"),
+  ("a panic while a parameter that is never mentioned holds a struct", prog [fd 0
+      (.print (.call 1 (mk [i32 1, s0 (i32 2)]))), fd 2 (.seq (.print (i32 7)) (.bin .div (i32 1) (i32 0)))],
+    "panic[7]"),
+  ("a timeout while a parameter that is never mentioned holds a struct", prog [fd 0
+      (.print (.call 1 (mk [i32 1, s0 (i32 2)]))), fd 2 (.loop (.print (i32 1)))],
+    "timeout[1, 1, 1, 1, 1, 1, 1, 1, 1, 1]"),
   ("a store into a slot the loop moved, each round", prog [fd 0 (.letE 0 (s0 (i32 0)) (seqs [
       countLoop 1 3 (seqs [.discard (.move 0), .store (pl 0) (s0 (cp 1))]), .drop (pl 0)]))],
     "done[0, 1, 2, 3]")

@@ -75,13 +75,16 @@ def slotBound : Drops.Expr → Nat
   | .store p e => max (p.slot + 1) (slotBound e)
   | .drop p => p.slot + 1
   | .matchE p arms => max (p.slot + 1) (slotBoundArms arms)
+termination_by structural e => e
 def slotBoundArgs : Drops.Args → Nat
   | .nil => 0
   | .cons e rest => max (slotBound e) (slotBoundArgs rest)
+termination_by structural as => as
 def slotBoundArms : Drops.Arms → Nat
   | .nil => 0
   | .wild body => slotBound body
   | .cons _ _ bs body rest => max (bindsBound bs) (max (slotBound body) (slotBoundArms rest))
+termination_by structural as => as
 end
 
 /-- The operands that read the values of the arguments, stored by `args as k`:
@@ -138,17 +141,20 @@ def expr : Drops.Expr → Nat → Nat → Stmt
   | .brk, _, _ => .brk
   | .cont, _, _ => .cont
   | .ret e, _, k => .seq (expr e k (k + 1)) (.ret (.move k))
+termination_by structural e => e
 /-- Store the value of each argument in its own temporary: argument `i` in
 `k + i`, using the temporaries above it while it is computed. -/
 def args : Drops.Args → Nat → Stmt
   | .nil, _ => .skip
   | .cons e rest, k => .seq (expr e k (k + 1)) (args rest (k + 1))
+termination_by structural as => as
 /-- Every arm stores its result in `dst` and ends the scopes of its pattern's variables. -/
 def arms : Drops.Arms → Nat → Nat → Flat.Arms
   | .nil, _, _ => .nil
   | .wild body, dst, k => .wild (expr body dst k)
   | .cons v moves bs body rest, dst, k =>
       .cons v moves bs (.seq (expr body dst k) (deads bs)) (arms rest dst k)
+termination_by structural as => as
 end
 
 /-- The first temporary of a function: above its parameters and every slot it mentions. -/
