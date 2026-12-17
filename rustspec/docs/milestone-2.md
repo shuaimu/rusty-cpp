@@ -86,6 +86,15 @@ Milestone 1 found its spec mistakes after the proofs were written. So this time:
 - **Done** when `scripts/gate.sh` passes on a clean checkout, with every check of milestone 1
   at the same amounts, plus planted bugs for the new features.
 
+**Result (2026-12-17): passed** on a clean checkout of `31ceef04` in 22 minutes: nine
+theorems, 5,000 valid and 2,000 broken programs without a disagreement, 31 of 31 planted
+bugs caught. In addition, 5,000 valid and 3,000 broken programs from a seed not used before
+(`--seed 20261217`): no disagreement with rustc. Later commits change only documents and
+where a test script keeps its temporary files.
+
+**Not covered:** no bug is planted in the parser or the checker. The programs that rustc
+accepts and we reject were sorted by cause for seed 1 only.
+
 ## Work packages
 
 | | Package | Phase A | Phase B |

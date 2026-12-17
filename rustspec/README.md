@@ -44,7 +44,7 @@ Exit 4 means undefined behaviour; the theorems say that this cannot happen.
 
 ## Checks
 
-    scripts/gate.sh           # everything, about 15 minutes
+    scripts/gate.sh           # everything, about 25 minutes
     scripts/gate.sh --quick   # fewer generated programs, no planted bugs
 
 The gate checks that the spec matches `scripts/spec.sha256`, that each theorem proves
