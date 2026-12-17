@@ -28,7 +28,7 @@ open Surface Elab
 
 namespace ElabProof
 
-@[simp] theorem guard_some {p : Prop} [Decidable p] {u : Unit} :
+theorem guard_some {p : Prop} [Decidable p] {u : Unit} :
     (guard p : Option Unit) = some u ↔ p := by
   unfold guard; split <;> simp_all [failure]
 
