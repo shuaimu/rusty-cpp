@@ -4,12 +4,12 @@ Levels: core,drops,flat
 
 --- a/RustSpec/Spec/Basic.lean
 +++ b/RustSpec/Spec/Basic.lean
-@@ -279,7 +279,7 @@
+@@ -347,7 +347,7 @@
  def dropGlue (H : Handlers) (impl : Nat → Option (Val → Trace → Res Val)) :
      Val → Trace → Res Unit
    | .int _ _, tr | .bool _, tr | .unit, tr => .ok () tr
 -  | .box v, tr => H.drop v tr
 +  | .box _, tr => .ok () tr
+   | .enum _ _ fs, tr => dropAll H fs tr
    | .struct sid fs, tr => match impl sid with
      | none => dropAll H fs tr
-     | some run => match run (.struct sid fs) tr with

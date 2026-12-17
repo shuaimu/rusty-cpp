@@ -4,9 +4,9 @@ Levels: core,drops,flat
 
 --- a/RustSpec/Spec/Basic.lean
 +++ b/RustSpec/Spec/Basic.lean
-@@ -281,9 +281,9 @@
-   | .int _ _, tr | .bool _, tr | .unit, tr => .ok () tr
+@@ -350,9 +350,9 @@
    | .box v, tr => H.drop v tr
+   | .enum _ _ fs, tr => dropAll H fs tr
    | .struct sid fs, tr => match impl sid with
 -    | none => dropAll H fs tr
 +    | none => dropAll H fs.reverse tr

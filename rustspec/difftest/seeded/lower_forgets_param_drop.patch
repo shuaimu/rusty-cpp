@@ -4,11 +4,12 @@ Levels: drops,flat
 
 --- a/RustSpec/Impl/LowerDrops.lean
 +++ b/RustSpec/Impl/LowerDrops.lean
-@@ -54,6 +54,7 @@
- /-- Drop the parameters that still hold a value, last one first. -/
- def dropParams : Nat → Drops.Expr
-   | 0 => .unit
-+  | 1 => .unit
-   | n + 1 => .seq (dropIfLive n) (dropParams n)
+@@ -109,7 +109,7 @@
+   nparams := d.params.length
+   body := setFlags (params d.params.length)
+     (.after (lowerE false (params d.params.length) (params d.params.length) d.body)
+-      (dropVars (params d.params.length)))
++      (dropVars (params d.params.length).dropLast))
  
- def lowerFn (d : Core.FnDef) : Drops.FnDef where
+ /-- A `Drop` impl takes `self` in slot 0 and gives it back at the end. -/
+ def lowerDropImpl (body : Core.Expr) : Drops.FnDef where

@@ -4,12 +4,12 @@ Levels: drops,flat
 
 --- a/RustSpec/Impl/LowerDrops.lean
 +++ b/RustSpec/Impl/LowerDrops.lean
-@@ -34,7 +34,7 @@
-   | .call f args => .call f (lowerArgs args)
-   | .ite c t e => .ite (lowerE c) (lowerE t) (lowerE e)
+@@ -68,7 +68,7 @@
+   | .ite c t e => .ite (lowerE self brk ret c) (lowerE self brk ret t) (lowerE self brk ret e)
    | .letE x _ init body =>
--      .letE x (lowerE init) (.seq (.setFlag x true) (.after (lowerE body) (dropIfLive x)))
-+      .letE x (lowerE init) (.seq (.setFlag x true) (.after (lowerE body) .unit))
-   | .seq a b => .seq (.discard (lowerE a)) (lowerE b)
+       .letE x (lowerE self brk ret init)
+-        (.seq (.setFlag x true) (.after (lowerE self (x :: brk) (x :: ret) body) (dropIfLive x)))
++        (.seq (.setFlag x true) (.after (lowerE self (x :: brk) (x :: ret) body) .unit))
+   | .seq a b => .seq (.discard (lowerE self brk ret a)) (lowerE self brk ret b)
    | .assign ⟨x, []⟩ e =>
-       .seq (.store ⟨x, []⟩ (.after (lowerE e) (dropIfLive x))) (.setFlag x true)
+       .seq (.store ⟨x, []⟩ (.after (lowerE self brk ret e) (dropIfLive x))) (.setFlag x true)

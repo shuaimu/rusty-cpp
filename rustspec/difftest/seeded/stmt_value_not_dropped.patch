@@ -4,9 +4,9 @@ Levels: core
 
 --- a/RustSpec/Spec/Core.lean
 +++ b/RustSpec/Spec/Core.lean
-@@ -128,8 +128,7 @@
-       endScope H x
-       pure r
+@@ -193,8 +193,7 @@
+       declare x (← eval H init)
+       M.ensure (eval H body) (endScope H x)
    | .seq a b => do
 -      let v ← eval H a
 -      M.lift (H.drop v)

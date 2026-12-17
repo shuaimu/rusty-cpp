@@ -4,7 +4,7 @@ Levels: flat
 
 --- a/RustSpec/Impl/Flatten.lean
 +++ b/RustSpec/Impl/Flatten.lean
-@@ -91,7 +91,7 @@
+@@ -132,7 +132,7 @@
        .seq (expr e k (k + 1)) (.seq (.store p (.move k)) (unitTo dst))
    | .drop p, dst, _ => .seq (.drop p) (unitTo dst)
    | .discard e, dst, k =>

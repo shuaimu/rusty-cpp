@@ -4,7 +4,7 @@ Levels: core,drops,flat
 
 --- a/RustSpec/Spec/Basic.lean
 +++ b/RustSpec/Spec/Basic.lean
-@@ -190,7 +190,7 @@
+@@ -244,7 +244,7 @@
    | .mul => checked t (a * b)
    | .div => if b = 0 then M.panic else checked t (a.tdiv b)
    | .rem => if b = 0 then M.panic

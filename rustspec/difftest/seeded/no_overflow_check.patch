@@ -4,7 +4,7 @@ Levels: core,drops,flat
 
 --- a/RustSpec/Spec/Basic.lean
 +++ b/RustSpec/Spec/Basic.lean
-@@ -173,7 +173,7 @@
+@@ -227,7 +227,7 @@
  
  /-- An arithmetic result, or the overflow panic (`-C overflow-checks=on`). -/
  def checked (t : IntTy) (i : Int) : M σ Val :=
