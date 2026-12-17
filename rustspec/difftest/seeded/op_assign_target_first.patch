@@ -4,7 +4,7 @@ Levels: core,drops,flat
 
 --- a/RustSpec/Impl/Elab.lean
 +++ b/RustSpec/Impl/Elab.lean
-@@ -293,8 +293,7 @@
+@@ -346,8 +346,7 @@
          match elabE G K Δ (some (.int t)) s with
          | some (c, T) =>
            if T = .int t then
