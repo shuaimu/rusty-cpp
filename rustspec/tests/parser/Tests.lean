@@ -1792,7 +1792,7 @@ nesting of statements. -/
 partial def gStmt (gc : GC) (d : Nat) : R (SBlock → SBlock) := do
   let k := 1 + (← rr 3)
   let printI : R (SBlock → SBlock) := do return .stmt true (.print (← gI gc k))
-  match ← rr 24 with
+  match ← rr 26 with
   | 0 | 1 | 2 => printI
   | 3 | 4 => return .stmt true (.print (← gB gc k))
   | 5 =>
@@ -1885,6 +1885,9 @@ partial def gStmt (gc : GC) (d : Nat) : R (SBlock → SBlock) := do
     return stmtBL (.matchE s (.cons p (.block thn) (.cons .wild (.block els) .nil))) (← rchance 50)
   | 19 | 20 => if gc.inLoop then gJump gc k else printI
   | 21 => if ← rchance 15 then gJump { gc with inLoop := false } k else printI
+  -- a value that is dropped: `({ 1 } - m);`, `-m;`, `match x { .. };`
+  | 22 => return .stmt true (← gI gc k)
+  | 23 => return .stmt true (← gB gc k)
   | _ =>
     if d == 0 then printI else return stmtBL (.block (← gBody gc (d - 1))) (← rchance 50)
 end
