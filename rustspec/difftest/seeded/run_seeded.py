@@ -68,11 +68,13 @@ def patched_files(patch):
         return [ln[6:].split('\t')[0].strip() for ln in f if ln.startswith('+++ b/')]
 
 
-def run_harness(extra, env_extra, failures):
+def run_harness(extra, env_extra, failures, tests=True):
     env = dict(os.environ)
     env.update(env_extra)
-    cmd = [sys.executable, os.path.join(DIFFTEST, 'harness.py'), '--tests', '--only-ok-tests',
-           '--no-shrink', '--quiet', '--stop-after', '1', '--failures', failures] + extra
+    cmd = [sys.executable, os.path.join(DIFFTEST, 'harness.py')]
+    if tests:
+        cmd += ['--tests', '--only-ok-tests']
+    cmd += ['--no-shrink', '--quiet', '--stop-after', '1', '--failures', failures] + extra
     r = subprocess.run(cmd, capture_output=True, text=True, env=env)
     out = r.stdout
     m = re.search(r'FAILURES\s+(\d+)', out)
@@ -98,6 +100,8 @@ def main():
     ap.add_argument('--valid', type=int, default=300)
     ap.add_argument('--seed', type=int, default=777000)
     ap.add_argument('--only', nargs='*')
+    ap.add_argument('--no-tests', action='store_true',
+                    help='generated programs only: does the generator alone catch each bug?')
     ap.add_argument('--project', default=ROOT, help='project to copy (default: this checkout)')
     ap.add_argument('--ref', help='take RustSpec/ and the lake files from this git ref instead')
     a = ap.parse_args()
@@ -159,9 +163,10 @@ def main():
         else:
             engine_args = ['--engine', 'lean', '--lean-project', copy]
         engine_args += ['--valid', str(a.valid), '--seed', str(a.seed)]
-        print('engine: %s; harness: tests/ok and %d generated programs per bug' % (engine, a.valid))
+        print('engine: %s; harness: %s%d generated programs per bug' % (
+            engine, '' if a.no_tests else 'tests/ok and ', a.valid))
         t = time.time()
-        rc, nfail, first, out, _ = run_harness(engine_args, {}, os.path.join(work, 'f-baseline'))
+        rc, nfail, first, out, _ = run_harness(engine_args, {}, os.path.join(work, 'f-baseline'), not a.no_tests)
         print('%-34s %s %4.0fs  %s' % ('(no bug)', 'passes' if rc == 0 else 'FAILS',
                                      time.time() - t, first[:150]), flush=True)
         if rc != 0:
@@ -175,7 +180,8 @@ def main():
             t = time.time()
             if a.standin:
                 rc, nfail, first, out, got = run_harness(
-                    engine_args, {'RUSTSPEC_STANDIN_BUG': info.get('knob', name)}, os.path.join(work, 'f-' + name))
+                    engine_args, {'RUSTSPEC_STANDIN_BUG': info.get('knob', name)}, os.path.join(work, 'f-' + name),
+                    not a.no_tests)
             else:
                 saved = {}
                 for fp in patched_files(ppath):
@@ -194,7 +200,8 @@ def main():
                         results.append((name, 'build failed', info.get('levels', ''), ' | '.join(err)[:300]))
                         print('%-34s build failed: %s' % (name, ' | '.join(err)[:200]))
                         continue
-                    rc, nfail, first, out, got = run_harness(engine_args, {}, os.path.join(work, 'f-' + name))
+                    rc, nfail, first, out, got = run_harness(engine_args, {}, os.path.join(work, 'f-' + name),
+                                                             not a.no_tests)
                 finally:
                     for fp, data in saved.items():
                         with open(os.path.join(copy, fp), 'wb') as f:
