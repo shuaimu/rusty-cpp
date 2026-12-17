@@ -30,6 +30,14 @@ n_ax=$(grep -cE "depends on axioms|does not depend on any axioms" <<< "$out")
 other=$(tr '\n' ' ' <<< "$out" | grep -oE 'depends on axioms: \[[^]]*\]' | grep -oE '\[[^]]*\]' | tr -d '[],' | tr -s ' ' '\n' | grep -vxE 'propext|Classical.choice|Quot.sound|' | sort -u)
 [ "$n_ax" = 9 ] && [ -z "$other" ] && ok "only standard axioms" || bad "axioms: $n_ax of 9 reported; unexpected: $other"
 
+bad_tests=
+for t in tests/*.lean docs/spec-review/*.lean; do
+  lake env lean "$t" > "$log" 2>&1 || { bad_tests="$bad_tests $t"; tail -5 "$log"; }
+done
+[ -z "$bad_tests" ] && ok "Lean tests and the spec review's checks" || bad "failing:$bad_tests"
+
+if bash tests/parser/run.sh > "$log" 2>&1; then ok "parser tests"; else bad "parser tests"; tail -20 "$log"; fi
+
 if [ -x difftest/run.sh ]; then
   if [ "${1:-}" = --quick ]; then difftest/run.sh --quick; else difftest/run.sh; fi
   [ $? = 0 ] && ok "difftest" || bad "difftest"

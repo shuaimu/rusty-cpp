@@ -1,6 +1,6 @@
 import RustSpec.Impl.Parser
 import RustSpec.Impl.Print
-import RustSpec.Spec.Flat
+import RustSpec.Impl.Compile
 /-!
 # The `rustspec` command line
 
@@ -11,26 +11,16 @@ rustspec dump [--level surface|core|drops|flat] FILE.rs
 
 `run` prints one event per line, oldest first: integers in decimal, booleans as
 `true`/`false`. Exit status: 0 finished, 134 panic, 2 rejected (stderr says by
-which phase), 3 out of fuel, 4 stuck, 1 usage or I/O error or a pass that is not
-linked into this build. The default level is `flat`, the compiler's output.
+which phase), 3 out of fuel, 4 stuck, 1 usage or I/O error.
+The default level is `flat`, the compiler's output.
 
 `dump` prints a level: `surface` is the parsed program printed back as Rust,
 the others are the Lean trees.
 
-The passes after the parser come from other work packages. `Driver.main` takes
-them as a `Passes` record; `Main.lean` says which ones are linked.
+For `flat`, the program that runs is the result of `compile`, the function that the
+theorems are about. `core` and `drops` show its intermediate steps.
 -/
 namespace RustSpec.Driver
-
-/-- The compiler passes after parsing. `none`: not linked into this build. -/
-structure Passes where
-  elaborate : Option (Surface.SProgram → Option Core.Program) := none
-  checkProgram : Option (Core.Program → Bool) := none
-  lowerDrops : Option (Core.Program → Drops.Program) := none
-  flatten : Option (Drops.Program → Flat.Program) := none
-
-/-- Nothing linked: every pass after the parser reports "not linked yet". -/
-def Passes.placeholder : Passes := {}
 
 /-- Fuel bounds how deeply calls and drops nest: each nested call or drop
 uses one unit, calls one after the other do not add up. `handlers P n` is built
@@ -102,15 +92,11 @@ def rejected (phase msg : String) : IO UInt32 := do
   IO.eprintln s!"rustspec: rejected by {phase}: {msg}"
   return 2
 
-def notLinked (pass : String) : IO UInt32 := do
-  IO.eprintln s!"rustspec: the pass `{pass}` is not linked yet"
-  return 1
-
 def dumpText {α : Type} [Repr α] (a : α) : IO UInt32 := do
   IO.println (toString (repr a))
   return 0
 
-def main (passes : Passes) (args : List String) : IO UInt32 := do
+def main (args : List String) : IO UInt32 := do
   let parsed : Except String Options := match args with
     | "run" :: rest => parseOptions { run := true } rest
     | "dump" :: rest => parseOptions { run := false } rest
@@ -132,20 +118,17 @@ def main (passes : Passes) (args : List String) : IO UInt32 := do
   if o.level == .surface then
     IO.print (printProgram surface)
     return 0
-  let some elaborate := passes.elaborate | notLinked "elaborate"
   let some core := elaborate surface
     | rejected "elaborate" "the program is outside the subset or ill-typed"
-  let some check := passes.checkProgram | notLinked "checkProgram"
-  unless check core do
+  unless checkProgram core do
     return ← rejected "checkProgram" "the program is ill-typed or uses a moved value"
-  if o.level == .core then
-    return ← if o.run then report (Core.run o.fuel core) else dumpText core
-  let some lowerDrops := passes.lowerDrops | notLinked "lowerDrops"
-  let drops := lowerDrops core
-  if o.level == .drops then
-    return ← if o.run then report (Drops.run o.fuel drops) else dumpText drops
-  let some flatten := passes.flatten | notLinked "flatten"
-  let flat := flatten drops
-  if o.run then report (Flat.run o.fuel flat) else dumpText flat
+  match o.level with
+  | .surface | .core => if o.run then report (Core.run o.fuel core) else dumpText core
+  | .drops =>
+    let drops := lowerDrops core
+    if o.run then report (Drops.run o.fuel drops) else dumpText drops
+  | .flat =>
+    let some flat := compile surface | rejected "compile" "this cannot happen"
+    if o.run then report (Flat.run o.fuel flat) else dumpText flat
 
 end RustSpec.Driver

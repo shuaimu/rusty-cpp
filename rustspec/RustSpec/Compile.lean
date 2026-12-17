@@ -1,24 +1,16 @@
-import RustSpec.Impl.Elab
-import RustSpec.Impl.Check
-import RustSpec.Impl.LowerDrops
-import RustSpec.Impl.Flatten
+import RustSpec.Impl.Compile
 import RustSpec.Proofs.Elab
 import RustSpec.Proofs.Check
 import RustSpec.Proofs.Safety
 import RustSpec.Proofs.LowerDrops
 import RustSpec.Proofs.Flatten
 /-!
-# The whole compiler, and its correctness
+# The whole compiler is correct
 
-Puts the passes together, and their theorems. Nothing new is proved here.
+Puts the theorems about the passes together. `compile` is in `Impl/Compile.lean`; the
+`rustspec` executable runs that same function.
 -/
 namespace RustSpec
-
-/-- Elaborate, check, write out the drops, flatten. -/
-def compile (s : Surface.SProgram) : Option Flat.Program :=
-  match elaborate s with
-  | none => none
-  | some P => if checkProgram P then some (flatten (lowerDrops P)) else none
 
 namespace Theorems
 

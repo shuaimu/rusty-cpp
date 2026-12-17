@@ -20,3 +20,4 @@ import RustSpec.Compile
 import RustSpec.Impl.Parser
 import RustSpec.Impl.Print
 import RustSpec.Impl.Driver
+import RustSpec.Impl.Compile

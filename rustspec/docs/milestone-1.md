@@ -82,7 +82,7 @@ or a box (partial moves), places inside temporaries (`f().x`), recursive structs
 | `RustSpec.checkProgram` | `Core.Program → Bool` | `RustSpec/Impl/Check.lean` |
 | `RustSpec.lowerDrops` | `Core.Program → Drops.Program` | `RustSpec/Impl/LowerDrops.lean` |
 | `RustSpec.flatten` | `Drops.Program → Flat.Program` | `RustSpec/Impl/Flatten.lean` |
-| `RustSpec.compile` | `Surface.SProgram → Option Flat.Program` | `RustSpec/Compile.lean` |
+| `RustSpec.compile` | `Surface.SProgram → Option Flat.Program` | `RustSpec/Impl/Compile.lean` |
 | `RustSpec.Theorems.*` | one theorem per statement | `RustSpec/Proofs/*.lean` |
 
 Command line: `rustspec run [--level core|drops|flat] [--fuel N] FILE.rs` prints one
@@ -125,7 +125,7 @@ variables in declaration order. It must catch every one.
    the real passes, and uses no axioms beyond `propext`, `Classical.choice`, `Quot.sound`.
 4. No `sorry`, `axiom`, `native_decide`, `unsafe`, `implemented_by`, `extern`, or
    `partial` in `Impl/` and `Proofs/` (the parser may use `partial`).
-5. Every hand-written test passes; at least 5,000 generated valid programs agree with
+5. Every hand-written test passes, including those of the parser and the spec review; at least 5,000 generated valid programs agree with
    rustc, 2,000 broken ones are treated soundly, and all seeded bugs are caught.
 
 **Result (2026-12-16): passed** on a clean checkout of `3b2d6bba`, in 13 minutes. In

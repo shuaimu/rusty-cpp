@@ -29,8 +29,8 @@ Exit 4 means undefined behaviour; the theorems say that this cannot happen.
 | Path | What |
 |---|---|
 | `RustSpec/Spec/` | The specification. Start with `Basic`, `Core`, `Statements`. |
-| `RustSpec/Impl/` | The parser and the compiler passes |
-| `RustSpec/Compile.lean` | The passes put together, and the theorem about the whole compiler |
+| `RustSpec/Impl/` | The parser, the compiler passes, and `compile`, which joins the passes |
+| `RustSpec/Compile.lean` | The theorem about `compile` |
 | `RustSpec/Proofs/` | The proofs |
 | `difftest/`, `tests/` | Comparison with rustc, and hand-written cases |
 | `docs/milestone-1.md` | The plan, the supported subset, and what has to be trusted |
@@ -46,8 +46,9 @@ The gate checks that the spec matches `scripts/spec.sha256`, that each theorem p
 exactly the statement in `Spec/Statements.lean` without gaps, and that the compiler
 agrees with rustc.
 
-**Not proved:** the parser, the printer, and that the specification matches real Rust.
-Tests cover these.
+**Not proved:** the parser, the printer, the command line, and that the specification
+matches real Rust. Tests cover these. The command line runs `compile`, the same function
+that the theorems are about.
 
 ## Changing the spec
 

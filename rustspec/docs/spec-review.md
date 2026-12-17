@@ -8,9 +8,9 @@ the Rust Reference shipped with it (`rust-docs`).
 ## Summary
 
 - **Seven issues filed**, `docs/spec-issues/w8-1.md` .. `w8-7.md`. The two that made us
-  accept programs rustc rejects or runs differently (w8-1, w8-2) and four of the
+  accept programs rustc rejects or runs differently (w8-1, w8-2) and three of the
   others are fixed by spec changes 1 and 2; w8-4 is documented as not modelled; w8-7
-  (low) is open.
+  (low) is left to the parser (see `spec-changes.md`).
 - **Everything else in Basic, Core, Typing, Surface and Elab agrees with rustc** on
   every program tried: 118 rustc programs, about 45 of them translated to Core
   by hand and run with `Core.run`, and 57 run end to end through the real
