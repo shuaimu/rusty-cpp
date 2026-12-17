@@ -38,15 +38,22 @@ The match (`Rel`, `XRel`) says:
   list is the same panic: Core stops on its way out, Drops before it leaves;
 * if that gets stuck, nothing is claimed.
 
-This is about the scope the induction hypothesis speaks of: the hypothesis for the body
-of a `let x` uses the lists with `x` in front, and one step outwards (`scope_sim`) ends
-`x` on both sides: Core drops it or forgets it, Drops finds it moved and makes it absent.
-Then the lists without `x` describe the rest of the way out. The lists need no invariant
-of their own: a repeated variable, or one that is absent when the exit starts, makes
-Core's way out stuck.
+The induction hypothesis speaks of the innermost scope: for the body of a `let x` it
+uses the lists with `x` in front. One step outwards (`scope_sim`) ends `x` on both sides:
+Core drops it or forgets it, Drops finds it moved and makes it absent. Then the lists
+without `x` describe the rest of the way out. Nothing about the lists is carried along
+while evaluating: when Core's way out succeeds, its list has no repeated variable (the
+second end of a variable finds it absent and gets stuck), and `XR` records that, because
+the Drops side needs it to peel the variables off one at a time.
 
 Exits from operands and arguments make Core stuck (`M.noExit`), so nothing is claimed
 about them.
+
+**Function bodies.** A function body is lowered with both lists equal to its parameters,
+its outermost scopes. `scope_sim` for those scopes leads to the empty lists, where a
+`return` is caught in the same way on both sides (`top_sim`). A `Drop` impl starts
+with empty lists, and its lowered `return` itself drops the value and moves `self` out,
+as Core does after catching it (`runDropImpl_sim`).
 -/
 namespace RustSpec.LowerDropsProof
 open RustSpec LowerDrops
@@ -286,14 +293,6 @@ theorem mem_params : ∀ n y, y ∈ params n ↔ y < n
   | n + 1, y => by
       simp only [params, List.mem_cons, mem_params n y]
       omega
-
-theorem nodup_params : ∀ n, (params n).Nodup
-  | 0 => List.nodup_nil
-  | n + 1 => List.nodup_cons.mpr ⟨fun h => Nat.lt_irrefl n ((mem_params n n).mp h), nodup_params n⟩
-
-theorem mem_armVars (bs : Core.Binds) (y : Nat) : y ∈ armVars bs ↔ y ∈ bs.map (·.2) := by
-  simp [armVars]
-
 
 /-! ## Matching frames and handlers -/
 
