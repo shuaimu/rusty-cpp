@@ -1,0 +1,15 @@
+Bug: `MIN % -1` gives 0 instead of panicking
+Knob: min_rem_no_panic
+Levels: core,drops,flat
+
+--- a/RustSpec/Spec/Basic.lean
++++ b/RustSpec/Spec/Basic.lean
+@@ -190,7 +190,7 @@
+   | .mul => checked t (a * b)
+   | .div => if b = 0 then M.panic else checked t (a.tdiv b)
+   | .rem => if b = 0 then M.panic
+-            else if t.inRange (a.tdiv b) then checked t (a.tmod b) else M.panic
++            else checked t (a.tmod b)
+   | .eq => pure (.bool (a == b))
+   | .ne => pure (.bool (a != b))
+   | .lt => pure (.bool (decide (a < b)))

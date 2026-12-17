@@ -1,0 +1,14 @@
+Bug: the drop lowering forgets to drop the first parameter
+Knob: lower_forgets_param_drop
+Levels: drops,flat
+
+--- a/RustSpec/Impl/LowerDrops.lean
++++ b/RustSpec/Impl/LowerDrops.lean
+@@ -54,6 +54,7 @@
+ /-- Drop the parameters that still hold a value, last one first. -/
+ def dropParams : Nat → Drops.Expr
+   | 0 => .unit
++  | 1 => .unit
+   | n + 1 => .seq (dropIfLive n) (dropParams n)
+ 
+ def lowerFn (d : Core.FnDef) : Drops.FnDef where

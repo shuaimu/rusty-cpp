@@ -1,0 +1,41 @@
+Bug: `p = e` drops the old value of p before evaluating e
+Knob: assign_drop_first
+Levels: core
+
+--- a/RustSpec/Spec/Core.lean
++++ b/RustSpec/Spec/Core.lean
+@@ -84,6 +84,23 @@
+   | .moved => M.put (ρ.set x .absent)
+   | .absent => M.stuck
+ 
++/-- Seeded bug: drop what `p` holds now, without changing it. -/
++def dropOld (H : Handlers) (p : Place) : M Env Unit := do
++  match (← M.get) p.slot with
++  | .live old => match old.read p.path with
++    | some w => M.lift (H.drop w)
++    | none => M.stuck
++  | _ => pure ()
++
++/-- Seeded bug: store without dropping. -/
++def storeNew (p : Place) (v : Val) : M Env Unit := do
++  match (← M.get) p.slot, p.path with
++  | .moved, [] => M.put ((← M.get).set p.slot (.live v))
++  | .live old, path => match old.write path v with
++    | some new => M.put ((← M.get).set p.slot (.live new))
++    | none => M.stuck
++  | _, _ => M.stuck
++
+ /-- `p = v`, with `v` already evaluated: drop what `p` holds, if anything, then
+ store `v`. Assigning to a moved-out variable drops nothing. Such a variable can only
+ be assigned as a whole, not one field of it. The drop cannot touch this function's
+@@ -132,8 +149,9 @@
+       M.lift (H.drop v)
+       eval H b
+   | .assign p e => do
++      dropOld H p
+       let v ← eval H e
+-      assignTo H p v
++      storeNew p v
+       pure .unit
+   | .print e => do
+       printVal (← eval H e)

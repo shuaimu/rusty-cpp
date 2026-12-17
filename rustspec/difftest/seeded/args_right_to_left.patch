@@ -1,0 +1,28 @@
+Bug: call arguments are evaluated right to left
+Knob: args_right_to_left
+Levels: core
+
+--- a/RustSpec/Spec/Core.lean
++++ b/RustSpec/Spec/Core.lean
+@@ -115,7 +115,7 @@
+   | .mkStruct sid order args => do buildStruct sid order (← evalArgs H args)
+   | .boxNew e => do pure (.box (← eval H e))
+   | .call f args => do
+-      let vs ← evalArgs H args
++      let vs ← evalArgsRev H args
+       M.lift (H.call f vs)
+   | .ite c t e => do
+       match ← eval H c with
+@@ -143,6 +143,12 @@
+   | .cons e rest => do
+       let v ← eval H e
+       let vs ← evalArgs H rest
++      pure (v :: vs)
++def evalArgsRev (H : Handlers) : Args → M Env (List Val)
++  | .nil => pure []
++  | .cons e rest => do
++      let vs ← evalArgsRev H rest
++      let v ← eval H e
+       pure (v :: vs)
+ end
+ 

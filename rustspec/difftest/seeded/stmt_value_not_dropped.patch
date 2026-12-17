@@ -1,0 +1,16 @@
+Bug: the value of a statement `e;` is not dropped
+Knob: stmt_value_not_dropped
+Levels: core
+
+--- a/RustSpec/Spec/Core.lean
++++ b/RustSpec/Spec/Core.lean
+@@ -128,8 +128,7 @@
+       endScope H x
+       pure r
+   | .seq a b => do
+-      let v ← eval H a
+-      M.lift (H.drop v)
++      let _ ← eval H a
+       eval H b
+   | .assign p e => do
+       let v ← eval H e

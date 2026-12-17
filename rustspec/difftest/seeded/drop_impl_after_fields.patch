@@ -1,0 +1,22 @@
+Bug: the Drop impl runs after the fields are dropped
+Knob: drop_impl_after_fields
+Levels: core,drops,flat
+
+--- a/RustSpec/Spec/Basic.lean
++++ b/RustSpec/Spec/Basic.lean
+@@ -282,9 +282,12 @@
+   | .box v, tr => H.drop v tr
+   | .struct sid fs, tr => match impl sid with
+     | none => dropAll H fs tr
+-    | some run => match run (.struct sid fs) tr with
+-      | .ok (.struct _ fs') tr' => dropAll H fs' tr'
+-      | .ok _ _ => .stuck
++    | some run => match dropAll H fs tr with
++      | .ok _ tr' => match run (.struct sid fs) tr' with
++        | .ok _ tr'' => .ok () tr''
++        | .panic tr'' => .panic tr''
++        | .timeout tr'' => .timeout tr''
++        | .stuck => .stuck
+       | .panic tr' => .panic tr'
+       | .timeout tr' => .timeout tr'
+       | .stuck => .stuck

@@ -1,0 +1,15 @@
+Bug: parameters are dropped first to last
+Knob: params_first_to_last
+Levels: core
+
+--- a/RustSpec/Spec/Core.lean
++++ b/RustSpec/Spec/Core.lean
+@@ -149,7 +149,7 @@
+ /-- Drop the parameters, last one first. -/
+ def endParams (H : Handlers) : Nat → M Env Unit
+   | 0 => pure ()
+-  | n + 1 => do endScope H n; endParams H n
++  | n + 1 => do endParams H n; endScope H n
+ 
+ def runFn (H : Handlers) (d : FnDef) (vs : List Val) : Trace → Res Val :=
+   if vs.length = d.params.length then

@@ -1,0 +1,79 @@
+#!/usr/bin/env python3
+"""Stand-in for the `rustspec` executable, built from difftest/specmodel.py.
+
+  rustspec run [--level core|drops|flat] [--fuel N] FILE.rs
+
+Exit status: 0 finished, 134 panic, 2 rejected, 3 out of fuel, 4 stuck.
+Environment:
+  RUSTSPEC_STANDIN_BUG=name   run with one seeded bug (see specmodel.BUGS)
+  RUSTSPEC_STANDIN_MODE=reject-all | accept-all | stuck-all   negative controls
+"""
+import os
+import sys
+import threading
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
+import specmodel  # noqa: E402
+
+
+def main(argv):
+    if len(argv) < 2 or argv[0] != 'run':
+        sys.stderr.write('usage: rustspec run [--level core|drops|flat] [--fuel N] FILE.rs\n')
+        return 64
+    level, fuel, path = 'flat', 100000, None
+    i = 1
+    while i < len(argv):
+        if argv[i] == '--level':
+            level = argv[i + 1]
+            i += 2
+        elif argv[i] == '--fuel':
+            fuel = int(argv[i + 1])
+            i += 2
+        else:
+            path = argv[i]
+            i += 1
+    if level not in ('core', 'drops', 'flat') or path is None:
+        sys.stderr.write('bad arguments\n')
+        return 64
+    mode = os.environ.get('RUSTSPEC_STANDIN_MODE', '')
+    if mode == 'reject-all':
+        sys.stderr.write('rejected by parse: negative control\n')
+        return 2
+    if mode == 'accept-all':
+        return 0
+    if mode == 'stuck-all':
+        return 4
+    with open(path) as f:
+        src = f.read()
+    try:
+        P = specmodel.compile_source(src)
+    except specmodel.Reject as ex:
+        sys.stderr.write('rejected by %s\n' % ex)
+        return 2
+    except RecursionError:
+        sys.stderr.write('rejected by parse: too deep\n')
+        return 2
+    bugs = []
+    b = os.environ.get('RUSTSPEC_STANDIN_BUG', '')
+    if b:
+        if b not in specmodel.BUGS:
+            sys.stderr.write('unknown bug %s\n' % b)
+            return 64
+        if level in specmodel.bug_levels(b):
+            bugs.append(b)
+    status, lines = specmodel.run(P, fuel, bugs)
+    out = sys.stdout
+    for ln in lines:
+        out.write(ln + '\n')
+    out.flush()
+    return {'done': 0, 'panic': 134, 'timeout': 3, 'stuck': 4}[status]
+
+
+if __name__ == '__main__':
+    sys.setrecursionlimit(200000)
+    threading.stack_size(512 * 1024 * 1024)
+    res = []
+    t = threading.Thread(target=lambda: res.append(main(sys.argv[1:])))
+    t.start()
+    t.join()
+    sys.exit(res[0] if res else 70)

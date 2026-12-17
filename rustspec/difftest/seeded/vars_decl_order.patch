@@ -1,0 +1,62 @@
+Bug: the variables of a block are dropped first to last
+Knob: vars_decl_order
+Levels: core
+
+--- a/RustSpec/Spec/Core.lean
++++ b/RustSpec/Spec/Core.lean
+@@ -100,8 +100,15 @@
+     | none => M.stuck
+   | _, _ => M.stuck
+ 
++instance : Inhabited (M σ α) := ⟨fun _ _ => .stuck⟩
++
++/-- Seeded bug: end several scopes, first to last. -/
++def endScopes (H : Handlers) : List Nat → M Env Unit
++  | [] => pure ()
++  | x :: xs => do endScope H x; endScopes H xs
++
+ mutual
+-def eval (H : Handlers) : Expr → M Env Val
++partial def eval (H : Handlers) : Expr → M Env Val
+   | .int t i => pure (.int t i)
+   | .bool b => pure (.bool b)
+   | .unit => pure .unit
+@@ -124,9 +131,7 @@
+       | _ => M.stuck
+   | .letE x _ init body => do
+       declare x (← eval H init)
+-      let r ← eval H body
+-      endScope H x
+-      pure r
++      evalSpine H [x] body
+   | .seq a b => do
+       let v ← eval H a
+       M.lift (H.drop v)
+@@ -138,12 +143,26 @@
+   | .print e => do
+       printVal (← eval H e)
+       pure .unit
+-def evalArgs (H : Handlers) : Args → M Env (List Val)
++partial def evalArgs (H : Handlers) : Args → M Env (List Val)
+   | .nil => pure []
+   | .cons e rest => do
+       let v ← eval H e
+       let vs ← evalArgs H rest
+       pure (v :: vs)
++/-- Seeded bug: run the rest of a block, then drop its variables in the order
++they were declared. -/
++partial def evalSpine (H : Handlers) (xs : List Nat) : Expr → M Env Val
++  | .letE x _ init body => do
++      declare x (← eval H init)
++      evalSpine H (xs ++ [x]) body
++  | .seq a b => do
++      let v ← eval H a
++      M.lift (H.drop v)
++      evalSpine H xs b
++  | e => do
++      let r ← eval H e
++      endScopes H xs
++      pure r
+ end
+ 
+ /-- Drop the parameters, last one first. -/
