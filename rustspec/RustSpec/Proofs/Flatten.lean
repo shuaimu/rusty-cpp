@@ -4,20 +4,29 @@ import RustSpec.Spec.Statements
 # Flattening keeps the behaviour
 
 The proof is a simulation, with the invariant described in `Impl/Flatten.lean`.
-`N` is the first temporary of the function.
+`N` is the first temporary of the function (`base`).
 
-* A slot below `N` (a variable of the function) holds the same in both
-  languages, or it is `absent` in `Drops` and clean in `Flat`: an exit skipped
-  its `.dead`, while `Drops` ended its scope (`SlotOk`).
-* The temporaries from `k` on are clean, and those in `[N, k)` hold what a
-  reference environment says (`Temps`). For `expr e dst k`, that reference is
-  the environment before, with the value of `e` in `dst` on a normal result.
-* A slot that is `absent` in `Drops` stays so: at the end of a function, every
-  variable that it declared is out of scope again.
+* `Agree`: a slot below `N`, a variable of the function, holds the same in both
+  languages, or it is `absent` in `Drops` and clean in `Flat` (`SlotOk`): an exit
+  skipped its `.dead`, while `Drops` ended its scope. The drop flags are equal.
+* `Temps N ρ0 k`: the temporaries from `k` on are clean, and those in `[N, k)` hold
+  what the reference environment `ρ0` says. After `expr e dst k`, the reference is
+  the environment before, with the value of `e` in `dst` on a normal result, and
+  unchanged on an exit (`SimE`).
+* A slot that is `absent` in `Drops` stays so. At the end of a function, every
+  variable that it declared is therefore out of scope again in `Drops`, and every
+  slot is clean in `Flat`, which is what `allClean` checks (`runFn_sim`).
 
-The first layer shows this for `eval` and `exec`, by structural recursion on the
-expression, for any handlers that agree whenever the `Drops` side is not stuck.
-The second layer is an induction on fuel.
+`Rel` relates the results of both sides: same kind of end, same trace, the same
+exit, and related frames.
+
+The first layer shows the simulation for `eval` and `exec`, by structural
+recursion on the expression (`sim_expr`), for any handlers that agree whenever
+the `Drops` side is not stuck. Most cases are built from a few shared steps:
+`rel_first` (a subexpression into the temporary `k`), `rel_bind_noExit` (code
+that `Drops` may not leave early), `rel_scope` (the end of a `let` or an arm),
+`rel_rounds` (a loop), and the lemmas about `Temps`. The second layer is an
+induction on fuel (`handlers_agree`).
 -/
 namespace RustSpec
 namespace FlattenProof
@@ -66,7 +75,8 @@ theorem onEnv_apply (m : M Env α) (fr : Frame) (tr : Trace) :
 theorem onEnv_ok {m : M Env α} {fr : Frame} (h : m fr.env tr = .ok (a, ρ) tr') :
     onEnv m fr tr = .ok (a, { fr with env := ρ }) tr' := by rw [onEnv_apply, h]
 
-theorem onEnv_ns {m : M Env α} {fr : Frame} (h : onEnv m fr tr ≠ .stuck) : m fr.env tr ≠ .stuck := by
+theorem onEnv_ns {m : M Env α} {fr : Frame} (h : onEnv m fr tr ≠ .stuck) :
+    m fr.env tr ≠ .stuck := by
   intro h'; apply h; rw [onEnv_apply, h']
 
 theorem bind_ok {m : M σ α} {f : α → M σ β} (h : m s tr = .ok (a, s') tr') :
@@ -420,8 +430,8 @@ theorem Temps.low (h : Temps N ρ0 k ρ) (hx : x < N) (hN : N ≤ k) : Temps N �
   h.congr (fun _ _ => rfl) (fun _ _ => set_ne (by omega)) hN
 
 /-- A first subexpression, run in `k`, left early. -/
-theorem Tidy.up {fd ff fd1 ff1 : Frame} (h : Tidy N fd ff.env (k + 1) fd1 ff1) (hc : ∀ y, k ≤ y → Clean (ff.env y))
-    (hN : N ≤ k) : Tidy N fd ff.env k fd1 ff1 :=
+theorem Tidy.up {fd ff fd1 ff1 : Frame} (h : Tidy N fd ff.env (k + 1) fd1 ff1)
+    (hc : ∀ y, k ≤ y → Clean (ff.env y)) (hN : N ≤ k) : Tidy N fd ff.env k fd1 ff1 :=
   ⟨h.agree, h.absent, h.temps.comp (Temps.refl hc) (by omega) hN⟩
 
 /-! ## Operations on the variables of the function
@@ -832,6 +842,23 @@ theorem rel_scope {m : M Frame Val} {m' : M Frame Unit} {fd0 fd1 ff1 : Frame} {�
 section cases
 variable {HD HF : Handlers}
 
+/-- A first subexpression, whose value goes to the temporary `k`. If it is left early,
+the temporaries from `k` on are clean as before. -/
+theorem rel_first {e : Drops.Expr} {fd ff : Frame} {f : Val → M Frame α} {f' : Unit → M Frame β}
+    {R : α → β → Frame → Frame → Prop} (ih : SimE N HD HF e) (hs : slotBound e ≤ N)
+    (hN : N ≤ k) (hag : Agree N fd ff) (hc : ∀ y, k ≤ y → Clean (ff.env y))
+    (hns : (Drops.eval HD e >>= f) fd tr ≠ .stuck)
+    (h2 : ∀ v fd1 ff1 tr1, Tidy N fd (ff.env.set k (.live v)) (k + 1) fd1 ff1 →
+      ff1.env k = .live v → f v fd1 tr1 ≠ .stuck →
+      Rel R (Tidy N fd ff.env k) (f v fd1 tr1) (f' () ff1 tr1)) :
+    Rel R (Tidy N fd ff.env k) ((Drops.eval HD e >>= f) fd tr)
+      ((Flat.exec HF (expr e k (k + 1)) >>= f') ff tr) :=
+  rel_bind hns (ih k (k + 1) fd ff tr hs hN (by omega) hag (hc k (Nat.le_refl _))
+      (fun y hy => hc y (by omega)))
+    (fun v _ fd1 ff1 tr1 hp =>
+      h2 v fd1 ff1 tr1 hp (by rw [hp.temps.frame k hN (by omega), set_eq]))
+    (fun _ _ h => h.up hc hN)
+
 theorem simE_leaf {e : Drops.Expr} (o : Flat.Operand)
     (he : ∀ fd tr, Drops.eval HD e fd tr = onEnv (Flat.operand o) fd tr)
     (hexpr : ∀ dst k, expr e dst k = .letS dst (.use o))
@@ -853,10 +880,7 @@ theorem simE_unary {e e' : Drops.Expr} (g : (σ : Type) → Val → M σ Val)
   intro dst k fd ff tr hse hN hk hag hdst hc hns
   rw [hD] at hns ⊢
   rw [hF, Flat.exec]
-  refine rel_bind hns (ih k (k + 1) fd ff tr (hs ▸ hse) (by omega) (by omega) hag
-    (hc k (Nat.le_refl _)) (fun y hy => hc y (by omega))) ?_ (fun _ _ h => h.up hc (by omega))
-  intro v _ fd1 ff1 tr1 hp hns1
-  have hv : ff1.env k = .live v := by rw [hp.temps.frame k (by omega) (by omega), set_eq]
+  refine rel_first ih (hs ▸ hse) (by omega) hag hc hns fun v fd1 ff1 tr1 hp hv hns1 => ?_
   have hT := hp.temps.take
   rcases hg v with ⟨w, hw⟩ | hw | hw <;> dsimp only at hw
   · rw [hw] at hns1 ⊢
@@ -961,10 +985,7 @@ theorem simE_ite (c t e : Drops.Expr) (ihc : SimE N HD HF c) (iht : SimE N HD HF
   have hse : slotBound e ≤ N := by simp only [slotBound] at hs; omega
   rw [Drops.eval] at hns ⊢
   rw [expr, Flat.exec]
-  refine rel_bind hns (ihc k (k + 1) fd ff tr hsc (by omega) (by omega) hag
-    (hc k (Nat.le_refl _)) (fun y hy => hc y (by omega))) ?_ (fun _ _ h => h.up hc (by omega))
-  intro cv _ fd1 ff1 tr1 hpc hns1
-  have hv : ff1.env k = .live cv := by rw [hpc.temps.frame k (by omega) (by omega), set_eq]
+  refine rel_first ihc hsc (by omega) hag hc hns fun cv fd1 ff1 tr1 hpc hv hns1 => ?_
   rw [Flat.exec, bind_ok (onEnv_ok (m := Flat.operand (.move k)) (takeSlot_live hv))]
   have T1 : Temps N ff.env k (ff1.env.set k .moved) := hpc.temps.take
   have hag1 : Agree N fd1 { ff1 with env := ff1.env.set k .moved } :=
@@ -992,10 +1013,7 @@ theorem simE_letE (x : Nat) (i b : Drops.Expr) (ihi : SimE N HD HF i) (ihb : Sim
   have hsb : slotBound b ≤ N := by simp only [slotBound] at hs; omega
   rw [Drops.eval] at hns ⊢
   rw [expr, Flat.exec]
-  refine rel_bind hns (ihi k (k + 1) fd ff tr hsi (by omega) (by omega) hag
-    (hc k (Nat.le_refl _)) (fun y hy => hc y (by omega))) ?_ (fun _ _ h => h.up hc (by omega))
-  intro v _ fd1 ff1 tr1 hp hns1
-  have hv : ff1.env k = .live v := by rw [hp.temps.frame k (by omega) (by omega), set_eq]
+  refine rel_first ihi hsi (by omega) hag hc hns fun v fd1 ff1 tr1 hp hv hns1 => ?_
   -- `let x = init`: `Core.declare` in `Drops`, `Flat.declare` in `Flat`
   have hagk := hp.agree.2.setF (s := .moved) (show N ≤ k by omega)
   obtain ⟨hD, hF⟩ := decl_sim (hagk x hx) (onEnv_ns (bind_ns hns1))
@@ -1021,9 +1039,7 @@ theorem simE_seq (a b : Drops.Expr) (iha : SimE N HD HF a) (ihb : SimE N HD HF b
   have hsb : slotBound b ≤ N := by simp only [slotBound] at hs; omega
   rw [Drops.eval] at hns ⊢
   rw [expr, Flat.exec]
-  refine rel_bind hns (iha k (k + 1) fd ff tr hsa (by omega) (by omega) hag
-    (hc k (Nat.le_refl _)) (fun y hy => hc y (by omega))) ?_ (fun _ _ h => h.up hc (by omega))
-  intro u _ fd1 ff1 tr1 hpa hns1
+  refine rel_first iha hsa (by omega) hag hc hns fun u fd1 ff1 tr1 hpa _ hns1 => ?_
   rcases expectUnit_cases u with ⟨rfl, hu⟩ | hu
   · rw [bind_ok (hu _ _ _)] at hns1 ⊢
     have T1 : Temps N ff.env k ff1.env := hpa.temps.release clean_unit (by omega)
@@ -1059,10 +1075,7 @@ theorem simE_store (p : Place) (e : Drops.Expr) (ih : SimE N HD HF e) :
   have hse : slotBound e ≤ N := by simp only [slotBound] at hs; omega
   rw [Drops.eval] at hns ⊢
   rw [expr, Flat.exec]
-  refine rel_bind hns (ih k (k + 1) fd ff tr hse (by omega) (by omega) hag
-    (hc k (Nat.le_refl _)) (fun y hy => hc y (by omega))) ?_ (fun _ _ h => h.up hc (by omega))
-  intro v _ fd1 ff1 tr1 hp hns1
-  have hv : ff1.env k = .live v := by rw [hp.temps.frame k (by omega) (by omega), set_eq]
+  refine rel_first ih hse (by omega) hag hc hns fun v fd1 ff1 tr1 hp hv hns1 => ?_
   obtain ⟨s', hne, hst⟩ := storeAt_ns (onEnv_ns (bind_ns hns1))
   have hF : Flat.exec HF (.store p (.move k)) ff1 tr1 =
       .ok ((), { ff1 with env := (ff1.env.set k .moved).set p.slot s' }) tr1 := by
@@ -1103,10 +1116,7 @@ theorem simE_discard (hH : HAgree HD HF) (e : Drops.Expr) (ih : SimE N HD HF e) 
   intro dst k fd ff tr hs hN hk hag hdst hc hns
   rw [Drops.eval] at hns ⊢
   rw [expr, Flat.exec]
-  refine rel_bind hns (ih k (k + 1) fd ff tr hs (by omega) (by omega) hag
-    (hc k (Nat.le_refl _)) (fun y hy => hc y (by omega))) ?_ (fun _ _ h => h.up hc (by omega))
-  intro v _ fd1 ff1 tr1 hp hns1
-  have hv : ff1.env k = .live v := by rw [hp.temps.frame k (by omega) (by omega), set_eq]
+  refine rel_first ih hs (by omega) hag hc hns fun v fd1 ff1 tr1 hp hv hns1 => ?_
   have hw : HD.drop v tr1 ≠ .stuck := by intro h; apply hns1; rw [bind_apply, lift_apply, h]
   have hT := hp.temps.take
   rw [Flat.exec, bind_apply (Flat.exec HF _), Flat.exec, onEnv_apply, dropAt_whole hv,
@@ -1139,9 +1149,7 @@ theorem simE_ifFlag (x : Nat) (e : Drops.Expr) (ih : SimE N HD HF e) :
   cases hf : fd.flags x with
   | true =>
     simp only [hf, ↓reduceIte] at hns ⊢
-    refine rel_bind hns (ih k (k + 1) fd ff tr hs (by omega) (by omega) hag
-      (hc k (Nat.le_refl _)) (fun y hy => hc y (by omega))) ?_ (fun _ _ h => h.up hc (by omega))
-    intro u _ fd1 ff1 tr1 hp hns1
+    refine rel_first ih hs (by omega) hag hc hns fun u fd1 ff1 tr1 hp _ hns1 => ?_
     rcases expectUnit_cases u with ⟨rfl, hu⟩ | hu
     · have hT := hp.temps.release clean_unit (by omega)
       rw [bind_ok (hu _ _ _), exec_unitTo (by rw [hT.frame dst hN hk]; exact hdst)]
@@ -1156,10 +1164,7 @@ theorem simE_print (e : Drops.Expr) (ih : SimE N HD HF e) : SimE N HD HF (.print
   intro dst k fd ff tr hs hN hk hag hdst hc hns
   rw [Drops.eval] at hns ⊢
   rw [expr, Flat.exec]
-  refine rel_bind hns (ih k (k + 1) fd ff tr hs (by omega) (by omega) hag
-    (hc k (Nat.le_refl _)) (fun y hy => hc y (by omega))) ?_ (fun _ _ h => h.up hc (by omega))
-  intro v _ fd1 ff1 tr1 hp hns1
-  have hv : ff1.env k = .live v := by rw [hp.temps.frame k (by omega) (by omega), set_eq]
+  refine rel_first ih hs (by omega) hag hc hns fun v fd1 ff1 tr1 hp hv hns1 => ?_
   have hT := hp.temps.take
   rcases printVal_cases v with ⟨ev, hpv⟩ | hpv
   · have hF : Flat.exec HF (.print (.move k)) ff1 tr1 =
@@ -1219,10 +1224,7 @@ theorem simE_ret (e : Drops.Expr) (ih : SimE N HD HF e) : SimE N HD HF (.ret e) 
   intro dst k fd ff tr hs hN hk hag hdst hc hns
   rw [Drops.eval] at hns ⊢
   rw [expr, Flat.exec]
-  refine rel_bind hns (ih k (k + 1) fd ff tr hs (by omega) (by omega) hag
-    (hc k (Nat.le_refl _)) (fun y hy => hc y (by omega))) ?_ (fun _ _ h => h.up hc (by omega))
-  intro v _ fd1 ff1 tr1 hp _
-  have hv : ff1.env k = .live v := by rw [hp.temps.frame k (by omega) (by omega), set_eq]
+  refine rel_first ih hs (by omega) hag hc hns fun v fd1 ff1 tr1 hp hv _ => ?_
   rw [Flat.exec, bind_ok (onEnv_ok (m := Flat.operand (.move k)) (takeSlot_live hv))]
   exact ⟨rfl, rfl, ⟨hp.agree.1, hp.agree.2.setF (by omega)⟩, hp.absent, hp.temps.take⟩
 
