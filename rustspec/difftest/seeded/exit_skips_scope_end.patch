@@ -1,0 +1,17 @@
+Bug: `break`, `continue` and `return` do not end the scopes they leave
+Knob: exit_skips_scope_end
+Levels: core
+
+--- a/RustSpec/Spec/Core.lean
++++ b/RustSpec/Spec/Core.lean
+@@ -192,7 +192,9 @@
+       | _ => M.stuck
+   | .letE x _ init body => do
+       declare x (← eval H init)
+-      M.ensure (eval H body) (endScope H x)
++      let v ← eval H body
++      endScope H x
++      pure v
+   | .seq a b => do
+       let v ← eval H a
+       M.lift (H.drop v)

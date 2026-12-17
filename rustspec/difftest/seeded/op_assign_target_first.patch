@@ -1,0 +1,16 @@
+Bug: `p += e` reads p before evaluating e (the elaborator)
+Knob: op_assign_target_first
+Levels: core,drops,flat
+
+--- a/RustSpec/Impl/Elab.lean
++++ b/RustSpec/Impl/Elab.lean
+@@ -293,8 +293,7 @@
+         match elabE G K Δ (some (.int t)) s with
+         | some (c, T) =>
+           if T = .int t then
+-            some (.letE Δ.length (.int t) c
+-              (.assign p (.bin op (.copy p) (.copy ⟨Δ.length, []⟩))), .unit)
++            some (.assign p (.bin op (.copy p) c), .unit)
+           else none
+         | none => none
+       else none

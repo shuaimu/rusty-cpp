@@ -1,0 +1,15 @@
+Bug: `break` does not drop the variables of the loop body it leaves (the drop lowering)
+Knob: lower_break_forgets_drops
+Levels: drops,flat
+
+--- a/RustSpec/Impl/LowerDrops.lean
++++ b/RustSpec/Impl/LowerDrops.lean
+@@ -77,7 +77,7 @@
+   | .print e => .print (lowerE self brk ret e)
+   | .matchE p arms => .matchE p (lowerArms self brk ret p.slot arms)
+   | .loop _ body => .loop (lowerE self [] ret body)
+-  | .brk => .seq (dropVars brk) .brk
++  | .brk => .brk
+   | .cont => .seq (dropVars brk) .cont
+   | .ret e =>
+       if self then .ret (.seq (.discard (.after (lowerE self brk ret e) (dropVars ret))) (.move 0))

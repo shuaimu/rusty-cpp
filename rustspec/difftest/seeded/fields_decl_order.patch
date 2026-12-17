@@ -4,7 +4,7 @@ Levels: core
 
 --- a/RustSpec/Spec/Core.lean
 +++ b/RustSpec/Spec/Core.lean
-@@ -177,7 +177,9 @@
+@@ -178,7 +178,9 @@
        let v ← M.noExit (eval H a)
        let w ← M.noExit (eval H b)
        evalBin op v w
@@ -15,7 +15,7 @@ Levels: core
    | .mkEnum eid k args => do pure (.enum eid k (← evalArgs H args))
    | .boxNew e => do pure (.box (← eval H e))
    | .unbox e => do unbox (← eval H e)
-@@ -219,6 +221,10 @@
+@@ -220,6 +222,10 @@
        let v ← M.noExit (eval H e)
        let vs ← evalArgs H rest
        pure (v :: vs)

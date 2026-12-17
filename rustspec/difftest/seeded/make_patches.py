@@ -25,6 +25,8 @@ CORE = 'RustSpec/Spec/Core.lean'
 BASIC = 'RustSpec/Spec/Basic.lean'
 LOWER = 'RustSpec/Impl/LowerDrops.lean'
 FLATTEN = 'RustSpec/Impl/Flatten.lean'
+ELAB = 'RustSpec/Impl/Elab.lean'
+SPEC_ELAB = 'RustSpec/Spec/Elab.lean'
 
 EVAL_BIN = """  | .bin op a b => do
       let v ← M.noExit (eval H a)
@@ -246,6 +248,49 @@ partial def evalSpine (H : Handlers) (xs : List Nat) : Expr → M Env Val
       .seq (expr e k (k + 1)) (.seq (.drop ⟨k, []⟩) (unitTo dst))""",
          """  | .discard e, dst, k =>
       .seq (expr e k (k + 1)) (unitTo dst)"""),
+    ]),
+    # ---- milestone 2: enums, match, loops, early exits, compound assignment
+    ('arm_vars_first_to_last', CORE, 'core', 'the variables of a match arm are dropped first to last', [
+        ("""  | (_, x) :: bs => do closeArm endVar bs; endVar x""",
+         """  | (_, x) :: bs => do endVar x; closeArm endVar bs"""),
+    ]),
+    ('continue_is_break', CORE, 'core', '`continue` leaves the loop like `break`', [
+        ("""  | .cont => M.exit .cont""",
+         """  | .cont => M.exit .brk"""),
+    ]),
+    ('exit_skips_scope_end', CORE, 'core',
+     '`break`, `continue` and `return` do not end the scopes they leave', [
+        ("""      M.ensure (eval H body) (endScope H x)""",
+         """      let v ← eval H body
+      endScope H x
+      pure v"""),
+    ]),
+    ('op_assign_target_first', ELAB, 'core,drops,flat',
+     '`p += e` reads p before evaluating e (the elaborator)', [
+        ("""            some (.letE Δ.length (.int t) c
+              (.assign p (.bin op (.copy p) (.copy ⟨Δ.length, []⟩))), .unit)""",
+         """            some (.assign p (.bin op (.copy p) c), .unit)"""),
+    ]),
+    ('for_end_inclusive', SPEC_ELAB, 'core,drops,flat', '`for x in a..b` runs for `x = b` too', [
+        ("""    .ite (.bin .lt (.copy ⟨i, []⟩) (.copy ⟨e, []⟩))""",
+         """    .ite (.bin .le (.copy ⟨i, []⟩) (.copy ⟨e, []⟩))"""),
+    ]),
+    ('lower_break_forgets_drops', LOWER, 'drops,flat',
+     '`break` does not drop the variables of the loop body it leaves (the drop lowering)', [
+        ("""  | .brk => .seq (dropVars brk) .brk""",
+         """  | .brk => .brk"""),
+    ]),
+    ('lower_return_forgets_drops', LOWER, 'drops,flat',
+     '`return` does not drop the variables it leaves (the drop lowering)', [
+        ("""      if self then .ret (.seq (.discard (.after (lowerE self brk ret e) (dropVars ret))) (.move 0))
+      else .ret (.after (lowerE self brk ret e) (dropVars ret))""",
+         """      if self then .ret (.seq (.discard (lowerE self brk ret e)) (.move 0))
+      else .ret (lowerE self brk ret e)"""),
+    ]),
+    ('flatten_arm_value_lost', FLATTEN, 'flat',
+     'the flattener stores the value of a variant arm in a temporary instead of the destination', [
+        ("""      .cons v moves bs (.seq (expr body dst k) (deads bs)) (arms rest dst k)""",
+         """      .cons v moves bs (.seq (expr body k (k + 1)) (deads bs)) (arms rest dst k)"""),
     ]),
 ]
 

@@ -1,0 +1,17 @@
+Bug: `return` does not drop the variables it leaves (the drop lowering)
+Knob: lower_return_forgets_drops
+Levels: drops,flat
+
+--- a/RustSpec/Impl/LowerDrops.lean
++++ b/RustSpec/Impl/LowerDrops.lean
+@@ -80,8 +80,8 @@
+   | .brk => .seq (dropVars brk) .brk
+   | .cont => .seq (dropVars brk) .cont
+   | .ret e =>
+-      if self then .ret (.seq (.discard (.after (lowerE self brk ret e) (dropVars ret))) (.move 0))
+-      else .ret (.after (lowerE self brk ret e) (dropVars ret))
++      if self then .ret (.seq (.discard (lowerE self brk ret e)) (.move 0))
++      else .ret (lowerE self brk ret e)
+   -- Core is stuck if `e` finishes, so only its exits matter.
+   | .coerce _ e => lowerE self brk ret e
+ def lowerArgs (self : Bool) (brk ret : List Nat) : Core.Args → Drops.Args

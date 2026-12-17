@@ -532,6 +532,8 @@ class Elab:
             c, te = self.expr(K, delta, t, e)
             if te != t:
                 rej('compound assignment type mismatch')
+            if 'op_assign_target_first' in ELAB_BUGS:
+                return ('assign', slot, path, ('bin', OPNAME[op], ('copy', slot, path), c)), T_UNIT
             h = len(delta)
             return ('let', h, t, c, ('assign', slot, path,
                                      ('bin', OPNAME[op], ('copy', slot, path), ('copy', h, ())))), T_UNIT
@@ -629,7 +631,7 @@ class Elab:
             rej('for body is not ()')
         it = t[1]
         core = ('let', n, t, c1, ('let', n + 1, t, c2, ('loop', True,
-                ('ite', ('bin', 'lt', ('copy', i, ()), ('copy', e, ())),
+                ('ite', ('bin', 'le' if 'for_end_inclusive' in ELAB_BUGS else 'lt', ('copy', i, ()), ('copy', e, ())),
                  ('let', n + 2, t, ('copy', i, ()),
                   ('seq', ('assign', i, (), ('bin', 'add', ('copy', i, ()), ('int', it, 1))), cbody2)),
                  ('coerce', T_UNIT, ('brk',))))))
@@ -1313,11 +1315,23 @@ BUGS = {
     'lower_forgets_field_assign_drop': 'Lower',  # `p.f = e` forgets the old field
     # in the flattener (Impl/Flatten.lean): the temporary of `e;` keeps its value
     'flatten_forgets_discard': 'Flat',
+    # milestone 2
+    'arm_vars_first_to_last': 'Core',     # a match arm's variables dropped first to last
+    'continue_is_break': 'Core',          # `continue` leaves the loop
+    'exit_skips_scope_end': 'Core',       # exits do not end the scopes they leave
+    'op_assign_target_first': 'Elab',     # `p += e` reads p before evaluating e
+    'for_end_inclusive': 'Elab',          # `a..b` includes b
+    'lower_break_forgets_drops': 'Lower',   # `break` leaves its loop body's variables undropped
+    'lower_return_forgets_drops': 'Lower',  # `return` leaves every variable undropped
+    'flatten_arm_value_lost': 'Flat',     # a variant arm's value goes to a temporary, not dst
 }
+
+# Seeded bugs in the elaborator: set by standin/rustspec before compile_source.
+ELAB_BUGS = set()
 
 
 def bug_levels(name):
-    return {'Core': ('core',), 'Basic': ('core', 'drops', 'flat'),
+    return {'Core': ('core',), 'Basic': ('core', 'drops', 'flat'), 'Elab': ('core', 'drops', 'flat'),
             'Lower': ('drops', 'flat'), 'Flat': ('flat',)}[BUGS[name]]
 
 
@@ -1436,17 +1450,21 @@ class Machine:
         H = n - 1
         env = {i: ('live', v) for i, v in enumerate(vs)}
         leftover = None
+        returned = False
         try:
             r = self.eval(H, env, body)
         except Exit as ex:
             if ex.kind == 'ret':        # M.catchReturn
                 r = ex.v
+                returned = True
             else:
                 leftover = ex           # M.ensure still cleans up, then M.runIn: stuck
                 r = None
         order = range(len(ps)) if 'params_first_to_last' in self.bugs else reversed(range(len(ps)))
         for x in order:
             if x == 0 and 'lower_forgets_param_drop' in self.bugs:
+                self.end_clean(env, x)
+            elif returned and 'lower_return_forgets_drops' in self.bugs:
                 self.end_clean(env, x)
             else:
                 self.end_scope(H, env, x)
@@ -1573,6 +1591,26 @@ class Machine:
         cleanup()
         return r
 
+    def ensure_exit(self, H, run, cleanup):
+        """M.ensure, with the kind of exit (None after a normal result) for the cleanup."""
+        try:
+            r = run()
+        except Exit as ex:
+            cleanup(ex.kind)
+            raise
+        cleanup(None)
+        return r
+
+    def end_var(self, H, env, x, kind):
+        """End the scope of x, left normally (kind None) or by an exit. With a seeded
+        bug of the drop lowering, an exit leaves x undropped, and Drops.endClean is stuck
+        if x still holds something that needs dropping."""
+        if kind is not None and (('lower_break_forgets_drops' in self.bugs and kind == 'brk')
+                                 or ('lower_return_forgets_drops' in self.bugs and kind == 'ret')):
+            self.end_clean(env, x)
+        else:
+            self.end_scope(H, env, x)
+
     def no_exit(self, H, env, e):
         try:
             return self.eval(H, env, e)
@@ -1674,7 +1712,11 @@ class Machine:
             self.declare(env, x, v)
             if 'lower_forgets_scope_drop' in self.bugs:
                 return self.ensure(H, lambda: self.eval(H, env, body), lambda: self.end_clean(env, x))
-            return self.ensure(H, lambda: self.eval(H, env, body), lambda: self.end_scope(H, env, x))
+            if 'exit_skips_scope_end' in self.bugs:
+                r = self.eval(H, env, body)
+                self.end_scope(H, env, x)
+                return r
+            return self.ensure_exit(H, lambda: self.eval(H, env, body), lambda kind: self.end_var(H, env, x, kind))
         if k == 'seq':
             v = self.eval(H, env, e[1])
             if 'flatten_forgets_discard' in self.bugs and needs_drop(v):
@@ -1741,7 +1783,7 @@ class Machine:
         if k == 'brk':
             raise Exit('brk')
         if k == 'cont':
-            raise Exit('cont')
+            raise Exit('brk' if 'continue_is_break' in self.bugs else 'cont')
         if k == 'ret':
             v = self.eval(H, env, e[1])
             raise Exit('ret', v)
@@ -1760,10 +1802,15 @@ class Machine:
             if k2 == kk:
                 self.open_arm(env, slot, path, fs, mv, bs)
 
-                def close():
-                    for _, x in reversed(bs):
-                        self.end_scope(H, env, x)
-                return self.ensure(H, lambda: self.eval(H, env, body), close)
+                def close(kind):
+                    for _, x in (bs if 'arm_vars_first_to_last' in self.bugs else reversed(bs)):
+                        self.end_var(H, env, x, kind)
+                if 'flatten_arm_value_lost' in self.bugs:
+                    def lost():
+                        self.eval(H, env, body)
+                        raise Stuck()
+                    return self.ensure_exit(H, lost, close)
+                return self.ensure_exit(H, lambda: self.eval(H, env, body), close)
             a = rest
 
     def open_arm(self, env, slot, path, fs, mv, bs):
