@@ -82,3 +82,7 @@ found none that we accept and rustc rejects, and none that behaves differently.
 - Wording notes R1, R2, R4 and R6 to R15 are applied, or were already covered by a comment.
   Only comments changed. R3 (an inductive type instead of two booleans) and R5 (two
   functions named `takesAll`) are not: the comments explain both well enough.
+
+## Frozen for the proofs of milestone 2 (2026-12-17)
+
+From here on, a rule changes only because of a counterexample, as in milestone 1.

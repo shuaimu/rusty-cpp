@@ -75,6 +75,9 @@ Milestone 1 found its spec mistakes after the proofs were written. So this time:
   the generators learn the new features, and an independent reviewer checks every rule.
   Ends when 5,000 generated programs agree and the review finds nothing new. The spec can
   still change. The proofs of milestone 1 do not build during this phase.
+  **Ended on 2026-12-17:** 5,000 generated programs agree with rustc at all three levels,
+  2,000 broken ones show no disagreement, and the review (`spec-review-2.md`) found no
+  serious mistake.
 - **Phase B: proofs.** The spec is frozen again, as in milestone 1. One worker per pass.
 - **Done** when `scripts/gate.sh` passes on a clean checkout, with every check of milestone 1
   at the same amounts, plus planted bugs for the new features.

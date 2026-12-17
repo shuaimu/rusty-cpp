@@ -3,12 +3,13 @@
 Read `docs/milestone-2.md`, then `docs/milestone-1.md`, then all of `RustSpec/Spec/`
 (about 1,950 lines). The spec files are the only interface between packages.
 
-**Phase A of milestone 2:** the proofs in `RustSpec/Proofs/` and `RustSpec/Compile.lean`
-do not build, and the passes do not build until their workers have extended them. Build
-single modules: `lake build RustSpec.Impl.Elab`. The executable needs all passes:
-`lake build rustspec`. Do not touch the proofs in phase A, but write passes so that they
-can be proved: total, structurally recursive functions, close to the rules, no `partial`
-(except in the parser and printer).
+**Phase B of milestone 2, the proofs.** The spec is frozen: see "Rules about proofs". The
+passes are finished and tested; only change one if a proof shows that it is wrong, or if a
+small change makes the proof much simpler, and then run its tests again. The proofs of
+milestone 1 in `RustSpec/Proofs/` are the starting point. They do not build until their
+workers have adapted them, so build single modules, such as
+`lake build RustSpec.Proofs.Check`, not plain `lake build`. The names and types of the
+final theorems are fixed by `scripts/Gate.lean`.
 
 ## Where you work
 
