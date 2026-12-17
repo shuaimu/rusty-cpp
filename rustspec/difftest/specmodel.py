@@ -1,21 +1,27 @@
-"""A Python transcription of the milestone-1 spec, used as a stand-in compiler.
+"""A Python transcription of the milestone-2 spec, used as a stand-in compiler.
 
   elaborate  RustSpec/Spec/Elab.lean     (Surface -> Core, left-to-right types)
-  check      RustSpec/Spec/Typing.lean   (HasTy: types and use after move)
+  check      RustSpec/Spec/Typing.lean   (HasTy: types, use after move, loops)
   run        RustSpec/Spec/Core.lean     (Core.eval, handlers by fuel)
-             RustSpec/Spec/Basic.lean    (evalInt, checked, buildStruct, dropGlue)
+             RustSpec/Spec/Basic.lean    (evalInt, checked, buildStruct, dropGlue, M)
 
-It is only a stand-in: the real reference is the Lean spec. `leancheck.py`
-prints the Core programs made here as Lean terms and runs `Core.run` on them,
-so the two can be compared.
+It is only a stand-in: the reference is the Lean spec, and it is transcribed
+from the Lean rules, not from what Rust does, because its purpose is to find
+where the two differ. The rules are relations; this is one deterministic way to
+find the derivation, and where the rules leave a choice (the set `L` of a loop,
+the set `B` after it) it takes the largest one, as a complete checker must.
 
 Core terms (tuples):
   ('int', t, i) ('bool', b) ('unit',) ('copy', slot, path) ('move', x)
-  ('un', op, e) ('bin', op, a, b) ('mk', sid, order, [args]) ('box', e)
-  ('call', f, [args]) ('ite', c, t, e) ('let', x, ty, init, body) ('seq', a, b)
-  ('assign', slot, path, e) ('print', e)
+  ('un', op, e) ('bin', op, a, b) ('mk', sid, order, [args]) ('mkenum', eid, k, [args])
+  ('box', e) ('unbox', e) ('call', f, [args]) ('ite', c, t, e) ('let', x, ty, init, body)
+  ('seq', a, b) ('assign', slot, path, e) ('print', e)
+  ('match', slot, path, arms) ('loop', breaks, body) ('brk',) ('cont',) ('ret', e)
+  ('coerce', ty, e)
+arms: ('nil',) ('wild', body) ('cons', k, moves, binds, body, rest), binds ((i, x), ...)
 paths: tuples of ('f', i) / ('d',)
-types: ('int', t) ('bool',) ('unit',) ('struct', sid) ('box', T)
+types: ('int', t) ('bool',) ('unit',) ('struct', sid) ('enum', eid) ('box', T) ('never',)
+values: ('int', t, i) ('bool', b) ('unit',) ('struct', sid, fs) ('enum', eid, k, fs) ('box', v)
 
 Seeded bugs: `bugs` is a set of names (see BUGS); each mirrors one patch in
 difftest/seeded/.
@@ -26,6 +32,12 @@ from rsast import RANGE, SIGNED
 ARITH = ('+', '-', '*', '/', '%')
 OPNAME = {'+': 'add', '-': 'sub', '*': 'mul', '/': 'div', '%': 'rem', '==': 'eq',
           '!=': 'ne', '<': 'lt', '<=': 'le', '>': 'gt', '>=': 'ge'}
+ARITH_NAMES = ('add', 'sub', 'mul', 'div', 'rem')
+
+T_INT = lambda t: ('int', t)  # noqa: E731
+T_BOOL = ('bool',)
+T_UNIT = ('unit',)
+T_NEVER = ('never',)
 
 
 class Reject(Exception):
@@ -39,6 +51,7 @@ def rej(msg):
 
 
 def is_copy(t):
+    """Ty.isCopy"""
     return t[0] in ('int', 'bool', 'unit')
 
 
@@ -47,16 +60,22 @@ def in_range(t, i):
     return lo <= i <= hi
 
 
-RESERVED = ["Box", "Drop", "bool", "u8", "i32", "i64", "u64", "i8", "i16", "u16", "u32",
-            "i128", "u128", "isize", "usize", "f32", "f64", "str", "char", "String", "Self", "self"]
+NOT_TYPE_NAMES = ["Box", "Drop", "bool", "u8", "i32", "i64", "u64", "i8", "i16", "u16", "u32",
+                  "i128", "u128", "isize", "usize", "f32", "f64", "str", "char", "String", "Self", "self"]
+NOT_VARIABLES = ["self", "_", "Some", "None", "Ok", "Err"]
+
+
+def nodup(xs):
+    return len(xs) == len(set(xs))
 
 
 # ----------------------------------------------------------------------------
-# Elaboration (Elab.lean)
+# Globals (Elab.lean: `globals`)
 
 class Globals:
-    def __init__(self, structs, fns):
+    def __init__(self, structs, enums, fns):
         self.structs = structs      # [(name, [(f, Ty)])]
+        self.enums = enums          # [(name, [(v, [Ty])])]
         self.fns = fns              # [(name, [Ty], Ty)]
 
     def struct_idx(self, s):
@@ -71,61 +90,64 @@ class Globals:
                 return i
         return None
 
+    def named(self, s):
+        return named_ty([n for n, _ in self.structs], [n for n, _ in self.enums], s)
 
-def resolve_ty(names, t):
+
+def named_ty(structs, enums, s):
+    """namedTy: structs first, then enums."""
+    if s in structs:
+        return ('struct', structs.index(s))
+    if s in enums:
+        return ('enum', enums.index(s))
+    return None
+
+
+def resolve_ty(named, t):
     k = t[0]
     if k == 'int':
         return t
     if k in ('bool', 'unit'):
         return t
     if k == 'named':
-        if t[1] in names:
-            return ('struct', names.index(t[1]))
-        return None
+        return named(t[1])
     if k == 'box':
-        r = resolve_ty(names, t[1])
+        r = resolve_ty(named, t[1])
         return None if r is None else ('box', r)
     return None
 
 
-def mentions(t):
-    if t[0] == 'struct':
-        return t[1]
-    if t[0] == 'box':
-        return mentions(t[1])
-    return None
+def sized(structs, enums):
+    """`sized`: going into fields (not boxes) always stops within n steps."""
+    n = len(structs) + len(enums)
 
-
-def acyclic(structs):
-    n = len(structs)
-
-    def bottoms(k, s):
-        if k == 0:
-            return False
-        if s >= len(structs):
-            return True
-        for _, t in structs[s][1]:
-            m = mentions(t)
-            if m is not None and not bottoms(k - 1, m):
+    def ends(k, t):
+        if t[0] == 'struct':
+            if k == 0:
                 return False
+            fs = structs[t[1]] if t[1] < len(structs) else []
+            return all(ends(k - 1, f) for f in fs)
+        if t[0] == 'enum':
+            if k == 0:
+                return False
+            fs = enums[t[1]] if t[1] < len(enums) else []
+            return all(ends(k - 1, f) for f in fs)
         return True
-    return all(bottoms(n + 1, s) for s in range(n))
-
-
-def nodup(xs):
-    return len(xs) == len(set(xs))
+    return all(all(ends(n, f) for f in d) for d in structs + enums)
 
 
 def globals_of(prog):
     sn = [it.a[0] for it in prog if it.k == 'structdef']
+    en = [it.a[0] for it in prog if it.k == 'enumdef']
     fnn = [it.a[0] for it in prog if it.k == 'fn']
     drops = [it.a[0] for it in prog if it.k == 'drop']
-    if not (nodup(sn) and nodup(fnn) and nodup(drops)):
+    if not (nodup(sn + en) and nodup(fnn) and nodup(drops)):
         rej('duplicate item names')
-    if any(s in RESERVED for s in sn):
-        rej('reserved struct name')
+    if any(s in NOT_TYPE_NAMES for s in sn + en):
+        rej('reserved type name')
     if any(d not in sn for d in drops):
-        rej('Drop impl for an unknown struct')
+        rej('Drop impl for something that is not a struct')
+    named = lambda s: named_ty(sn, en, s)  # noqa: E731
     structs = []
     for it in prog:
         if it.k == 'structdef':
@@ -134,11 +156,27 @@ def globals_of(prog):
                 rej('duplicate field')
             fs = []
             for f, t in fields:
-                r = resolve_ty(sn, t)
+                r = resolve_ty(named, t)
                 if r is None:
                     rej('unknown type in struct %s' % name)
                 fs.append((f, r))
             structs.append((name, fs))
+    enums = []
+    for it in prog:
+        if it.k == 'enumdef':
+            name, vs = it.a
+            if not vs or not nodup([v for v, _ in vs]):
+                rej('empty enum or duplicate variant')
+            rvs = []
+            for v, ts in vs:
+                rts = []
+                for t in ts:
+                    r = resolve_ty(named, t)
+                    if r is None:
+                        rej('unknown type in enum %s' % name)
+                    rts.append(r)
+                rvs.append((v, rts))
+            enums.append((name, rvs))
     fns = []
     for it in prog:
         if it.k == 'fn':
@@ -147,18 +185,22 @@ def globals_of(prog):
                 rej('duplicate parameter')
             ps = []
             for _, _, t in params:
-                r = resolve_ty(sn, t)
+                r = resolve_ty(named, t)
                 if r is None:
                     rej('unknown parameter type')
                 ps.append(r)
-            r = resolve_ty(sn, ret if ret is not None else rsast.T_UNIT)
+            r = resolve_ty(named, ret if ret is not None else rsast.T_UNIT)
             if r is None:
                 rej('unknown return type')
             fns.append((name, ps, r))
-    if not acyclic(structs):
-        rej('recursive struct')
-    return Globals(structs, fns)
+    if not sized([[t for _, t in fs] for _, fs in structs],
+                 [[t for _, ts in vs for t in ts] for _, vs in enums]):
+        rej('a type contains itself')
+    return Globals(structs, enums, fns)
 
+
+# ----------------------------------------------------------------------------
+# Locals
 
 class Local:
     __slots__ = ('name', 'slot', 'ty', 'mut')
@@ -178,11 +220,121 @@ def push(delta, x, t, m):
     return delta + [Local(x, len(delta), t, m)]
 
 
+class Ctl:
+    """Elab.lean `Ctl`: the result type of the function (if `return` is allowed),
+    and whether `break`/`continue` are."""
+    __slots__ = ('ret', 'loop')
+
+    def __init__(self, ret=None, loop=False):
+        self.ret, self.loop = ret, loop
+
+
+NOCTL = Ctl()
+
+
+def fit(T, A, c):
+    if T == A:
+        return c
+    if T == T_NEVER:
+        return ('coerce', A, c)
+    return None
+
+
+def join(T1, T2):
+    return T2 if T1 == T_NEVER else T1
+
+
+def next_expected(exp, T):
+    if exp is not None:
+        return exp
+    return None if T == T_NEVER else T
+
+
+UNREACHABLE = ('loop', False, ('unit',))
+
+
+def unboxes(n, c):
+    for _ in range(n):
+        c = ('unbox', c)
+    return c
+
+
+def lit_ok(t, neg, n):
+    v = -n if neg else n
+    return in_range(t, v) and (not neg or t in SIGNED)
+
+
+def moves_of(Ts, bs):
+    return any(i < len(Ts) and not is_copy(Ts[i]) for i, _ in bs)
+
+
+def takes_all_ty(Ts, bs):
+    bound = {i for i, _ in bs}
+    return all(i in bound or is_copy(Ts[i]) for i in range(len(Ts)))
+
+
+def breaks(e):
+    """SExpr.breaks on the rsast tree, with `if let`/`while let` read as the
+    `match`/`loop` that Surface.lean says they are."""
+    if e is None:
+        return False
+    k, a = e.k, e.a
+    if k == 'break':
+        return True
+    if k in ('loop', 'whilelet'):
+        # `while let` is a `loop`: its own breaks; its scrutinee is inside the loop
+        return False
+    if k == 'while':
+        return breaks(a[0])
+    if k == 'for':
+        return breaks(a[2]) or breaks(a[3])
+    for kind, x in rsast.sub_nodes(e):
+        if kind == 'e':
+            if breaks(x):
+                return True
+        else:
+            if block_breaks(x):
+                return True
+    return False
+
+
+def block_breaks(b):
+    for st in b.stmts:
+        if breaks(st.a[3] if st.k == 'let' else st.a[0]):
+            return True
+    return breaks(b.tail)
+
+
+class CArm:
+    __slots__ = ('pat', 'body', 'ty')
+
+    def __init__(self, pat, body, ty):
+        self.pat, self.body, self.ty = pat, body, ty
+
+
+def is_variant(p, k):
+    return p[0] == 'variant' and p[1] == k
+
+
+def desugar_iflet(e):
+    """`if let P = s {t} else {e}` is `match s { P => {t}, _ => {e} }`."""
+    p, s, t, f = e.a
+    return rsast.N('match', s, [[p, rsast.N('block', t)],
+                                [rsast.N('pwild'), rsast.N('block', f if f is not None else rsast.Block())]])
+
+
+def desugar_whilelet(e):
+    """`while let P = s {b}` is `loop { match s { P => {b}, _ => break } }`."""
+    p, s, b = e.a
+    m = rsast.N('match', s, [[p, rsast.N('block', b)], [rsast.N('pwild'), rsast.N('break')]])
+    return rsast.N('loop', rsast.Block([], m))
+
+
 class Elab:
     def __init__(self, G):
         self.G = G
-        self.snames = [s for s, _ in G.structs]
 
+    # ---- places: FieldOf, ElabP
     def field_of(self, f, t):
         if t[0] == 'struct':
             fields = self.G.structs[t[1]][1]
@@ -193,9 +345,10 @@ class Elab:
         if t[0] == 'box':
             ps, ft = self.field_of(f, t[1])
             return (('d',),) + ps, ft
-        rej('field access on a non-struct')
+        rej('field access on something that is not a struct')
 
     def place(self, delta, sp):
+        """Returns (local, slot, path, Ty)."""
         k = sp.k
         if k == 'var':
             v = find(delta, sp.a[0])
@@ -213,7 +366,9 @@ class Elab:
             return v, slot, path + (('d',),), t[1]
         raise ValueError(k)
 
-    def expr(self, delta, exp, s):
+    # ---- ElabE
+    def expr(self, K, delta, exp, s):
+        """Returns (core, Ty)."""
         k, a = s.k, s.a
         if k == 'int':
             neg, n, suf = a
@@ -223,63 +378,66 @@ class Elab:
                 t = exp[1]
             else:
                 t = 'i32'
-            val = -n if neg else n
-            if not in_range(t, val):
+            if not lit_ok(t, neg, n):
                 rej('literal out of range')
-            if neg and t not in SIGNED:
-                rej('negative unsigned literal')
-            return ('int', t, val), ('int', t)
+            return ('int', t, -n if neg else n), T_INT(t)
         if k == 'bool':
-            return ('bool', a[0]), rsast.T_BOOL
+            return ('bool', a[0]), T_BOOL
         if k == 'unit':
-            return ('unit',), rsast.T_UNIT
+            return ('unit',), T_UNIT
         if k == 'place':
             v, slot, path, t = self.place(delta, a[0])
             if is_copy(t):
                 return ('copy', slot, path), t
-            if path != () or v.name == 'self':
-                rej('move out of a field, a box or self')
-            return ('move', slot), t
+            if v.name == 'self':
+                rej('move out of self')
+            if path == ():
+                return ('move', slot), t
+            if all(p == ('d',) for p in path):
+                return unboxes(len(path), ('move', slot)), t
+            rej('move out of a field')
         if k == 'un':
             op, e = a
             if op == 'neg':
-                c, t = self.expr(delta, exp, e)
+                c, t = self.expr(K, delta, exp, e)
                 if t[0] != 'int' or t[1] not in SIGNED:
-                    rej('negation of a non-signed value')
+                    rej('negation of something that is not a signed integer')
                 return ('un', 'neg', c), t
-            c, t = self.expr(delta, rsast.T_BOOL, e)
-            if t != rsast.T_BOOL:
+            c, t = self.expr(K, delta, T_BOOL, e)
+            if t != T_BOOL:
                 rej('! on a non-bool')
             return ('un', 'not', c), t
         if k == 'bin':
             op, x, y = a
             if op in ARITH:
-                ca, ta = self.expr(delta, exp, x)
+                ca, ta = self.expr(NOCTL, delta, exp, x)
                 if ta[0] != 'int':
                     rej('arithmetic on a non-integer')
-                cb, tb = self.expr(delta, ta, y)
+                cb, tb = self.expr(NOCTL, delta, ta, y)
                 if tb != ta:
                     rej('operand types differ')
                 return ('bin', OPNAME[op], ca, cb), ta
             if op in ('&&', '||'):
-                ca, ta = self.expr(delta, rsast.T_BOOL, x)
-                cb, tb = self.expr(delta, rsast.T_BOOL, y)
-                if ta != rsast.T_BOOL or tb != rsast.T_BOOL:
+                ca, ta = self.expr(K, delta, T_BOOL, x)
+                if ta != T_BOOL:
+                    rej('&&/|| on a non-bool')
+                cb, tb = self.expr(K, delta, T_BOOL, y)
+                if tb != T_BOOL:
                     rej('&&/|| on a non-bool')
                 if op == '&&':
-                    return ('ite', ca, cb, ('bool', False)), rsast.T_BOOL
-                return ('ite', ca, ('bool', True), cb), rsast.T_BOOL
-            ca, ta = self.expr(delta, None, x)
+                    return ('ite', ca, cb, ('bool', False)), T_BOOL
+                return ('ite', ca, ('bool', True), cb), T_BOOL
+            ca, ta = self.expr(NOCTL, delta, None, x)
             if ta[0] == 'int':
-                cb, tb = self.expr(delta, ta, y)
+                cb, tb = self.expr(NOCTL, delta, ta, y)
                 if tb != ta:
                     rej('comparison of different types')
-                return ('bin', OPNAME[op], ca, cb), rsast.T_BOOL
-            if ta == rsast.T_BOOL and op in ('==', '!='):
-                cb, tb = self.expr(delta, rsast.T_BOOL, y)
-                if tb != rsast.T_BOOL:
+                return ('bin', OPNAME[op], ca, cb), T_BOOL
+            if ta == T_BOOL and op in ('==', '!='):
+                cb, tb = self.expr(NOCTL, delta, T_BOOL, y)
+                if tb != T_BOOL:
                     rej('comparison of different types')
-                return ('bin', OPNAME[op], ca, cb), rsast.T_BOOL
+                return ('bin', OPNAME[op], ca, cb), T_BOOL
             rej('comparison not supported on this type')
         if k == 'struct':
             name, fields = a
@@ -297,7 +455,7 @@ class Elab:
                 if idx is None:
                     rej('unknown field %s' % f)
                 ft = dfields[idx][1]
-                c, t = self.expr(delta, ft, e)
+                c, t = self.expr(NOCTL, delta, ft, e)
                 if t != ft:
                     rej('field type mismatch')
                 order.append(idx)
@@ -305,9 +463,23 @@ class Elab:
             if not nodup(order) or len(order) != len(dfields):
                 rej('missing or repeated field')
             return ('mk', sid, tuple(order), args), ('struct', sid)
+        if k == 'variant':
+            en, vn, args = a
+            nt = self.G.named(en)
+            if nt is None or nt[0] != 'enum':
+                rej('%s is not an enum' % en)
+            eid = nt[1]
+            vs = self.G.enums[eid][1]
+            kk = next((i for i, (v, _) in enumerate(vs) if v == vn), None)
+            if kk is None:
+                rej('unknown variant %s::%s' % (en, vn))
+            Ts = vs[kk][1]
+            return ('mkenum', eid, kk, self.args(delta, Ts, args)), ('enum', eid)
         if k == 'box':
             inner_exp = exp[1] if exp is not None and exp[0] == 'box' else None
-            c, t = self.expr(delta, inner_exp, a[0])
+            c, t = self.expr(K, delta, inner_exp, a[0])
+            if t == T_NEVER:
+                rej('Box::new of something that does not finish')
             return ('box', c), ('box', t)
         if k == 'call':
             f, args = a
@@ -317,32 +489,27 @@ class Elab:
             if i is None:
                 rej('unknown function %s' % f)
             _, ps, ret = self.G.fns[i]
-            if len(ps) != len(args):
-                rej('wrong number of arguments')
-            cargs = []
-            for pt, e in zip(ps, args):
-                c, t = self.expr(delta, pt, e)
-                if t != pt:
-                    rej('argument type mismatch')
-                cargs.append(c)
-            return ('call', i, cargs), ret
+            return ('call', i, self.args(delta, ps, args)), ret
         if k == 'if':
             c, tb, eb = a
-            cc, ct = self.expr(delta, rsast.T_BOOL, c)
-            if ct != rsast.T_BOOL:
-                rej('non-bool condition')
+            cc, ct = self.expr(K, delta, T_BOOL, c)
+            if ct != T_BOOL:
+                rej('condition is not bool')
             if eb is None:
-                cthen, tt = self.block(delta, rsast.T_UNIT, tb)
-                if tt != rsast.T_UNIT:
+                cthen, tt = self.block(K, delta, False, T_UNIT, tb)
+                c2 = fit(tt, T_UNIT, cthen)
+                if c2 is None:
                     rej('if without else must be ()')
-                return ('ite', cc, cthen, ('unit',)), rsast.T_UNIT
-            cthen, tt = self.block(delta, exp, tb)
-            celse, te = self.block(delta, exp if exp is not None else tt, eb)
-            if te != tt:
+                return ('ite', cc, c2, ('unit',)), T_UNIT
+            cthen, t1 = self.block(K, delta, False, exp, tb)
+            celse, t2 = self.block(K, delta, False, next_expected(exp, t1), eb)
+            T = join(t1, t2)
+            c1, c2 = fit(t1, T, cthen), fit(t2, T, celse)
+            if c1 is None or c2 is None:
                 rej('if branches differ')
-            return ('ite', cc, cthen, celse), tt
+            return ('ite', cc, c1, c2), T
         if k == 'block':
-            return self.block(delta, exp, a[0])
+            return self.block(K, delta, False, exp, a[0])
         if k == 'assign':
             sp, e = a
             v, slot, path, t = self.place(delta, sp)
@@ -350,55 +517,354 @@ class Elab:
                 rej('assignment to an immutable variable')
             if v.name == 'self' and path == ():
                 rej('assignment to self')
-            c, te = self.expr(delta, t, e)
-            if te != t:
+            c, te = self.expr(K, delta, t, e)
+            c2 = fit(te, t, c)
+            if c2 is None:
                 rej('assignment type mismatch')
-            return ('assign', slot, path, c), rsast.T_UNIT
+            return ('assign', slot, path, c2), T_UNIT
+        if k == 'opassign':
+            op, sp, e = a
+            v, slot, path, t = self.place(delta, sp)
+            if t[0] != 'int':
+                rej('compound assignment to a non-integer')
+            if not v.mut:
+                rej('compound assignment to an immutable variable')
+            c, te = self.expr(K, delta, t, e)
+            if te != t:
+                rej('compound assignment type mismatch')
+            h = len(delta)
+            return ('let', h, t, c, ('assign', slot, path,
+                                     ('bin', OPNAME[op], ('copy', slot, path), ('copy', h, ())))), T_UNIT
         if k == 'print':
-            c, t = self.expr(delta, None, a[0])
+            c, t = self.expr(K, delta, None, a[0])
             if t[0] not in ('int', 'bool'):
                 rej('println of a non-printable value')
-            return ('print', c), rsast.T_UNIT
+            return ('print', c), T_UNIT
+        if k == 'iflet':
+            return self.expr(K, delta, exp, desugar_iflet(s))
+        if k == 'whilelet':
+            return self.expr(K, delta, exp, desugar_whilelet(s))
+        if k == 'match':
+            return self.match(K, delta, exp, s)
+        if k == 'loop':
+            K2 = Ctl(K.ret, True)
+            c, t = self.block(K2, delta, False, T_UNIT, a[0])
+            c2 = fit(t, T_UNIT, c)
+            if c2 is None:
+                rej('loop body is not ()')
+            br = block_breaks(a[0])
+            return ('loop', br, c2), (T_UNIT if br else T_NEVER)
+        if k == 'while':
+            cc, ct = self.expr(Ctl(K.ret, False), delta, T_BOOL, a[0])
+            if ct != T_BOOL:
+                rej('while condition is not bool')
+            cb, tb = self.block(Ctl(K.ret, True), delta, False, T_UNIT, a[1])
+            cb2 = fit(tb, T_UNIT, cb)
+            if cb2 is None:
+                rej('while body is not ()')
+            return ('loop', True, ('ite', cc, cb2, ('coerce', T_UNIT, ('brk',)))), T_UNIT
+        if k == 'for':
+            return self.for_(K, delta, s)
+        if k == 'break':
+            if not K.loop:
+                rej('break outside a loop')
+            return ('brk',), T_NEVER
+        if k == 'continue':
+            if not K.loop:
+                rej('continue outside a loop')
+            return ('cont',), T_NEVER
+        if k == 'return':
+            if K.ret is None:
+                rej('return not allowed here')
+            if a[0] is None:
+                if K.ret != T_UNIT:
+                    rej('return without a value in a function that has one')
+                return ('ret', ('unit',)), T_NEVER
+            c, t = self.expr(K, delta, K.ret, a[0])
+            c2 = fit(t, K.ret, c)
+            if c2 is None:
+                rej('return type mismatch')
+            return ('ret', c2), T_NEVER
         raise ValueError(k)
 
-    def block(self, delta, exp, b):
-        return self.stmts(delta, exp, b.stmts, 0, b.tail)
+    def args(self, delta, Ts, args):
+        """ElabAs: exact types, no exits."""
+        if len(Ts) != len(args):
+            rej('wrong number of arguments')
+        out = []
+        for T, e in zip(Ts, args):
+            c, t = self.expr(NOCTL, delta, T, e)
+            if t != T:
+                rej('argument type mismatch')
+            out.append(c)
+        return out
 
-    def stmts(self, delta, exp, stmts, i, tail):
+    # ---- for
+    def for_(self, K, delta, s):
+        m, x, lo, hi, body = s.a
+        if x is not None and x in NOT_VARIABLES:
+            rej('bad loop variable')
+        n = len(delta)
+        if lo.k == 'int' and lo.a[2] is None:        # forLit: `0..n`
+            cb, tb = self.expr(NOCTL, delta, None, hi)
+            if tb[0] != 'int':
+                rej('range of a non-integer')
+            ca, ta = self.expr(NOCTL, push(delta, '', tb, False), tb, lo)
+            if ta != tb:
+                rej('range bounds differ')
+            c1, c2, i, e = cb, ca, n + 1, n
+        else:                                        # forE
+            ca, ta = self.expr(NOCTL, delta, None, lo)
+            if ta[0] != 'int':
+                rej('range of a non-integer')
+            cb, tb = self.expr(NOCTL, push(delta, '', ta, False), ta, hi)
+            if tb != ta:
+                rej('range bounds differ')
+            c1, c2, i, e = ca, cb, n, n + 1
+        t = ta
+        d2 = push(push(push(delta, '', t, False), '', t, False), x if x is not None else '', t, m)
+        cbody, tbody = self.block(Ctl(K.ret, True), d2, False, T_UNIT, body)
+        cbody2 = fit(tbody, T_UNIT, cbody)
+        if cbody2 is None:
+            rej('for body is not ()')
+        it = t[1]
+        core = ('let', n, t, c1, ('let', n + 1, t, c2, ('loop', True,
+                ('ite', ('bin', 'lt', ('copy', i, ()), ('copy', e, ())),
+                 ('let', n + 2, t, ('copy', i, ()),
+                  ('seq', ('assign', i, (), ('bin', 'add', ('copy', i, ()), ('int', it, 1))), cbody2)),
+                 ('coerce', T_UNIT, ('brk',))))))
+        return core, T_UNIT
+
+    # ---- match
+    def match(self, K, delta, exp, s):
+        sc, arms = s.a
+        if sc.k == 'place':
+            v, slot, path, t = self.place(delta, sc.a[0])
+            if t[0] == 'enum':
+                eid = t[1]
+                movable = path == () and v.name != 'self'
+                err = None
+                try:
+                    cs = self.arms(K, delta, exp, ('enum', eid, False, movable), arms)
+                    if not self.covers(('enum', eid), cs):
+                        rej('match does not cover every variant')
+                    T = join_arms(cs)
+                    ca = enum_arms(T, cs)
+                    if ca is None:
+                        rej('match arms differ')
+                    return ('match', slot, path, ca), T
+                except Reject as ex:
+                    err = ex
+                if path == ():
+                    raise err
+                # matchUnbox: some arm moves; the content is taken out first
+                c, tc = self.expr(K, delta, None, sc)
+                if tc != ('enum', eid):
+                    rej('match on *x')
+                h = len(delta)
+                cs = self.arms(K, push(delta, '', tc, False), exp, ('enum', eid, True, True), arms)
+                if not any(a.pat[0] == 'variant' and a.pat[2] for a in cs):
+                    raise err
+                if not self.covers(('enum', eid), cs):
+                    rej('match does not cover every variant')
+                T = join_arms(cs)
+                ca = enum_arms(T, cs)
+                if ca is None:
+                    rej('match arms differ')
+                return ('let', h, tc, c, ('match', h, (), ca)), T
+        c, tc = self.expr(K, delta, None, sc)
+        h = len(delta)
+        if tc[0] == 'enum':            # matchValue (or a place: see above)
+            if sc.k == 'place':
+                rej('match on a place of this type')
+            cs = self.arms(K, push(delta, '', tc, False), exp, ('enum', tc[1], True, True), arms)
+            if not self.covers(('enum', tc[1]), cs):
+                rej('match does not cover every variant')
+            T = join_arms(cs)
+            ca = enum_arms(T, cs)
+            if ca is None:
+                rej('match arms differ')
+            return ('let', h, tc, c, ('match', h, (), ca)), T
+        if tc[0] == 'int':             # matchInt
+            cs = self.arms(K, push(delta, '', tc, False), exp, ('int', tc[1]), arms)
+            if not any(a.pat == ('wild',) for a in cs):
+                rej('match on an integer without `_`')
+            T = join_arms(cs)
+            ci = int_arms(h, tc[1], T, cs)
+            if ci is None:
+                rej('match arms differ')
+            return ('let', h, tc, c, ci), T
+        rej('match on something that is not an enum or an integer')
+
+    def covers(self, sc, cs):
+        if any(a.pat == ('wild',) for a in cs):
+            return True
+        n = len(self.G.enums[sc[1]][1])
+        return all(any(is_variant(a.pat, k) for a in cs) for k in range(n))
+
+    def arms(self, K, delta, exp, sc, arms):
+        """ElabArms. sc: ('enum', eid, owned, movable) or ('int', t)."""
+        seen = []
+        out = []
+        for p, body in arms:
+            cp, d2 = self.pat(delta, sc, seen, p)
+            c, T = self.expr(K, d2, exp, body)
+            out.append(CArm(cp, c, T))
+            exp = next_expected(exp, T)
+            seen.append(cp)
+        return out
+
+    def pat(self, delta, sc, seen, p):
+        """elabPat"""
+        if ('wild',) in seen:
+            rej('arm after `_`')
+        if sc[0] == 'enum' and p.k == 'pvariant':
+            _, eid, owned, movable = sc
+            en, vn, bs = p.a
+            if self.G.named(en) != ('enum', eid):
+                rej('pattern of another type')
+            vs = self.G.enums[eid][1]
+            k = next((i for i, (v, _) in enumerate(vs) if v == vn), None)
+            if k is None:
+                rej('unknown variant in a pattern')
+            Ts = vs[k][1]
+            if any(is_variant(q, k) for q in seen):
+                rej('variant matched twice')
+            if not nodup([x for _, x in bs if x is not None]):
+                rej('a name bound twice in a pattern')
+            cbs, d2 = self.bind_fields(delta, bs, Ts)
+            mv = moves_of(Ts, cbs)
+            if mv and not (movable and takes_all_ty(Ts, cbs)):
+                rej('an arm that moves must take the whole variable')
+            if owned and not takes_all_ty(Ts, cbs):
+                rej('an arm on a temporary must take every field that is not Copy')
+            return ('variant', k, mv, tuple(cbs)), d2
+        if sc[0] == 'enum' and p.k == 'pwild':
+            _, eid, owned, _ = sc
+            vs = self.G.enums[eid][1]
+            if owned:
+                for k in range(len(vs)):
+                    if not any(is_variant(q, k) for q in seen) and not takes_all_ty(vs[k][1], []):
+                        rej('`_` on a temporary leaves a field behind')
+            return ('wild',), delta
+        if sc[0] == 'int' and p.k == 'pint':
+            neg, n = p.a
+            t = sc[1]
+            v = -n if neg else n
+            if not lit_ok(t, neg, n) or ('int', v) in seen:
+                rej('bad or repeated integer pattern')
+            return ('int', v), delta
+        if sc[0] == 'int' and p.k == 'pwild':
+            return ('wild',), delta
+        rej('pattern does not fit the scrutinee')
+
+    def bind_fields(self, delta, bs, Ts):
+        if len(bs) != len(Ts):
+            rej('wrong number of fields in a pattern')
+        out = []
+        for i, ((m, x), T) in enumerate(zip(bs, Ts)):
+            if x is None:
+                continue
+            if x in NOT_VARIABLES:
+                rej('bad name in a pattern')
+            out.append((i, len(delta)))
+            delta = push(delta, x, T, m)
+        return out, delta
+
+    # ---- ElabB
+    def block(self, K, delta, dead, exp, b):
+        return self.stmts(K, delta, dead, exp, b.stmts, 0, b.tail)
+
+    def stmts(self, K, delta, dead, exp, stmts, i, tail):
         if i == len(stmts):
-            if tail is None:
-                return ('unit',), rsast.T_UNIT
-            return self.expr(delta, exp, tail)
+            if tail is not None:
+                return self.expr(K, delta, exp, tail)
+            if dead:
+                return UNREACHABLE, T_NEVER
+            return ('unit',), T_UNIT
         st = stmts[i]
         if st.k == 'let':
             m, x, ann, e = st.a
-            if x == 'self':
-                rej('let self')
+            if x in NOT_VARIABLES:
+                rej('bad variable name')
             if ann is None:
-                c, t = self.expr(delta, None, e)
+                c, t = self.expr(K, delta, None, e)
+                if t == T_NEVER:
+                    rej('`let` without a type of something that does not finish')
+                d2 = dead
             else:
-                t = resolve_ty(self.snames, ann)
+                t = resolve_ty(self.G.named, ann)
                 if t is None:
                     rej('unknown type')
-                c, te = self.expr(delta, t, e)
-                if te != t:
+                c0, te = self.expr(K, delta, t, e)
+                c = fit(te, t, c0)
+                if c is None:
                     rej('let type mismatch')
-            cr, tr = self.stmts(push(delta, x, t, m), exp, stmts, i + 1, tail)
+                d2 = dead or te == T_NEVER
+            cr, tr = self.stmts(K, push(delta, x, t, m), d2, exp, stmts, i + 1, tail)
             return ('let', len(delta), t, c, cr), tr
         e, semi = st.a
         if semi:
-            c, _ = self.expr(delta, None, e)
+            c, A = self.expr(K, delta, None, e)
         else:
-            c, t = self.expr(delta, rsast.T_UNIT, e)
-            if t != rsast.T_UNIT:
+            if not rsast.is_blocklike(e) or (i + 1 == len(stmts) and tail is None):
+                rej('statement without `;`')
+            c, A = self.expr(K, delta, T_UNIT, e)
+            if A not in (T_UNIT, T_NEVER):
                 rej('statement without `;` must be ()')
-        cr, tr = self.stmts(delta, exp, stmts, i + 1, tail)
+        cr, tr = self.stmts(K, delta, dead or A == T_NEVER, exp, stmts, i + 1, tail)
         return ('seq', c, cr), tr
 
 
+def join_arms(cs):
+    T = T_NEVER
+    for a in reversed(cs):
+        T = join(a.ty, T)
+    return T
+
+
+def enum_arms(T, cs):
+    out = []
+    for a in cs:
+        if a.pat == ('wild',):
+            c = fit(a.ty, T, a.body)
+            if c is None:
+                return None
+            arms = ('wild', c)
+            for k, mv, bs, body in reversed(out):
+                arms = ('cons', k, mv, bs, body, arms)
+            return arms
+        if a.pat[0] != 'variant':
+            return None
+        c = fit(a.ty, T, a.body)
+        if c is None:
+            return None
+        out.append((a.pat[1], a.pat[2], a.pat[3], c))
+    arms = ('nil',)
+    for k, mv, bs, body in reversed(out):
+        arms = ('cons', k, mv, bs, body, arms)
+    return arms
+
+
+def int_arms(x, t, T, cs):
+    if not cs:
+        return None
+    a = cs[0]
+    if a.pat[0] == 'int':
+        c = fit(a.ty, T, a.body)
+        rest = int_arms(x, t, T, cs[1:])
+        if c is None or rest is None:
+            return None
+        return ('ite', ('bin', 'eq', ('copy', x, ()), ('int', t, a.pat[1])), c, rest)
+    if a.pat == ('wild',):
+        return fit(a.ty, T, a.body)
+    return None
+
+
 class Program:
-    def __init__(self, structs, fns, main):
+    def __init__(self, structs, enums, fns, main):
         self.structs = structs   # [([Ty], drop_body|None)]
+        self.enums = enums       # [[[Ty]]]: per enum, per variant, the field types
         self.fns = fns           # [([Ty], Ty, body)]
         self.main = main
 
@@ -411,29 +877,30 @@ def elaborate(prog):
     for sid, (name, fields) in enumerate(G.structs):
         body = None
         if name in drops:
-            c, t = E.block([Local('self', 0, ('struct', sid), True)], rsast.T_UNIT, drops[name])
-            if t != rsast.T_UNIT:
+            c, t = E.block(Ctl(T_UNIT, False), [Local('self', 0, ('struct', sid), True)], False, T_UNIT, drops[name])
+            body = fit(t, T_UNIT, c)
+            if body is None:
                 rej('Drop body must be ()')
-            body = c
         structs.append(([t for _, t in fields], body))
     fns = []
     for it, (name, ps, ret) in zip([i for i in prog if i.k == 'fn'], G.fns):
         params = it.a[1]
-        if any(x == 'self' for _, x, _ in params):
-            rej('parameter named self')
+        if any(x in NOT_VARIABLES for _, x, _ in params):
+            rej('bad parameter name')
         delta = []
         for (m, x, _), t in zip(params, ps):
             delta = push(delta, x, t, m)
-        c, t = E.block(delta, ret, it.a[3])
-        if t != ret:
+        c, t = E.block(Ctl(ret, False), delta, False, ret, it.a[3])
+        c2 = fit(t, ret, c)
+        if c2 is None:
             rej('function %s returns the wrong type' % name)
-        fns.append((ps, ret, c))
+        fns.append((ps, ret, c2))
     main = G.fn_idx('main')
     if main is None:
         rej('no main')
-    if G.fns[main][1] != [] or G.fns[main][2] != rsast.T_UNIT:
+    if G.fns[main][1] != [] or G.fns[main][2] != T_UNIT:
         rej('main must take nothing and return ()')
-    return Program(structs, fns, main)
+    return Program(structs, [[ts for _, ts in vs] for _, vs in G.enums], fns, main)
 
 
 # ----------------------------------------------------------------------------
@@ -461,142 +928,297 @@ def path_ty(P, t, path):
 
 def bin_ty(op, A):
     if A[0] == 'int':
-        return A if op in ('add', 'sub', 'mul', 'div', 'rem') else rsast.T_BOOL
-    if A == rsast.T_BOOL and op in ('eq', 'ne'):
-        return rsast.T_BOOL
+        return A if op in ARITH_NAMES else T_BOOL
+    if A == T_BOOL and op in ('eq', 'ne'):
+        return T_BOOL
     cfail('operator type')
 
 
-def has_ty(P, G, I, e):
-    """Returns (type, inits after). G: dict slot->Ty, I: frozenset of slots."""
+class TCtl:
+    """Typing.lean `Ctl`. brk/cont are lists that collect the inits at every
+    `break`/`continue` of the innermost loop (None: not allowed)."""
+    __slots__ = ('ret', 'brk', 'cont')
+
+    def __init__(self, ret=None, brk=None, cont=None):
+        self.ret, self.brk, self.cont = ret, brk, cont
+
+
+TNOCTL = TCtl()
+
+
+def max_slot(e, acc):
+    """The largest slot that a Core term mentions."""
     k = e[0]
-    if k == 'int':
-        if not in_range(e[1], e[2]):
-            cfail('literal range')
-        return ('int', e[1]), I
-    if k == 'bool':
-        return rsast.T_BOOL, I
-    if k == 'unit':
-        return rsast.T_UNIT, I
-    if k == 'copy':
-        _, slot, path = e
-        if slot not in G or slot not in I:
-            cfail('use of a moved or unknown variable')
-        t = path_ty(P, G[slot], path)
-        if not is_copy(t):
-            cfail('copy of a non-Copy value')
-        return t, I
-    if k == 'move':
-        x = e[1]
-        if x not in G or x not in I:
-            cfail('use of a moved or unknown variable')
-        if is_copy(G[x]):
-            cfail('move of a Copy value')
-        return G[x], I - {x}
-    if k == 'un':
-        t, I1 = has_ty(P, G, I, e[2])
-        if e[1] == 'neg':
-            if t[0] != 'int' or t[1] not in SIGNED:
-                cfail('neg')
-        elif t != rsast.T_BOOL:
-            cfail('not')
-        return t, I1
-    if k == 'bin':
-        ta, I1 = has_ty(P, G, I, e[2])
-        tb, I2 = has_ty(P, G, I1, e[3])
-        if ta != tb:
-            cfail('operand types')
-        return bin_ty(e[1], ta), I2
-    if k == 'mk':
-        _, sid, order, args = e
-        if sid >= len(P.structs):
-            cfail('struct')
-        fs = P.structs[sid][0]
-        if not nodup(order) or len(order) != len(fs) or len(args) != len(order):
-            cfail('struct fields')
-        for i, a in zip(order, args):
-            if i >= len(fs):
-                cfail('struct field index')
-            t, I = has_ty(P, G, I, a)
-            if t != fs[i]:
-                cfail('field type')
-        return ('struct', sid), I
-    if k == 'box':
-        t, I1 = has_ty(P, G, I, e[1])
-        return ('box', t), I1
-    if k == 'call':
-        _, f, args = e
-        if f >= len(P.fns):
-            cfail('fn')
-        ps, ret, _ = P.fns[f]
-        if len(ps) != len(args):
+    if k in ('copy', 'move', 'assign', 'let', 'match'):
+        acc[0] = max(acc[0], e[1])
+    if k == 'match':
+        def arms(a):
+            if a[0] == 'wild':
+                max_slot(a[1], acc)
+            elif a[0] == 'cons':
+                for _, x in a[3]:
+                    acc[0] = max(acc[0], x)
+                max_slot(a[4], acc)
+                arms(a[5])
+        arms(e[3])
+        return
+    for x in e[1:]:
+        if isinstance(x, tuple) and x and isinstance(x[0], str) and x[0] in CORE_TAGS:
+            max_slot(x, acc)
+        elif isinstance(x, list):
+            for y in x:
+                max_slot(y, acc)
+
+
+CORE_TAGS = {'int', 'bool', 'unit', 'copy', 'move', 'un', 'bin', 'mk', 'mkenum', 'box', 'unbox', 'call',
+             'ite', 'let', 'seq', 'assign', 'print', 'match', 'loop', 'brk', 'cont', 'ret', 'coerce'}
+
+
+class Checker:
+    def __init__(self, P, nslots):
+        self.P = P
+        self.ALL = frozenset(range(nslots))
+
+    def tys(self, G, I, args, Ts):
+        if len(args) != len(Ts):
             cfail('arity')
-        for pt, a in zip(ps, args):
-            t, I = has_ty(P, G, I, a)
-            if t != pt:
-                cfail('arg type')
-        return ret, I
-    if k == 'ite':
-        tc, I0 = has_ty(P, G, I, e[1])
-        if tc != rsast.T_BOOL:
-            cfail('cond')
-        t1, I1 = has_ty(P, G, I0, e[2])
-        t2, I2 = has_ty(P, G, I0, e[3])
-        if t1 != t2:
-            cfail('branches')
-        return t1, I1 & I2
-    if k == 'let':
-        _, x, T, init, body = e
-        if x in G:
-            cfail('slot reused')
-        t, I1 = has_ty(P, G, I, init)
-        if t != T:
-            cfail('let type')
+        for a, T in zip(args, Ts):
+            t, I = self.ty(TNOCTL, G, I, a)
+            if t != T:
+                cfail('argument type')
+        return I
+
+    def ty(self, K, G, I, e):
+        """HasTy: returns (type, inits after). G: dict slot->Ty, I: frozenset."""
+        P = self.P
+        k = e[0]
+        if k == 'int':
+            if not in_range(e[1], e[2]):
+                cfail('literal range')
+            return ('int', e[1]), I
+        if k == 'bool':
+            return T_BOOL, I
+        if k == 'unit':
+            return T_UNIT, I
+        if k == 'copy':
+            _, slot, path = e
+            if slot not in G or slot not in I:
+                cfail('use of a moved or unknown variable')
+            t = path_ty(P, G[slot], path)
+            if not is_copy(t):
+                cfail('copy of a non-Copy value')
+            return t, I
+        if k == 'move':
+            x = e[1]
+            if x not in G or x not in I:
+                cfail('use of a moved or unknown variable')
+            if is_copy(G[x]):
+                cfail('move of a Copy value')
+            return G[x], I - {x}
+        if k == 'un':
+            t, I1 = self.ty(K, G, I, e[2])
+            if e[1] == 'neg':
+                if t[0] != 'int' or t[1] not in SIGNED:
+                    cfail('neg')
+            elif t != T_BOOL:
+                cfail('not')
+            return t, I1
+        if k == 'bin':
+            ta, I1 = self.ty(TNOCTL, G, I, e[2])
+            tb, I2 = self.ty(TNOCTL, G, I1, e[3])
+            if ta != tb:
+                cfail('operand types')
+            return bin_ty(e[1], ta), I2
+        if k == 'mk':
+            _, sid, order, args = e
+            if sid >= len(P.structs):
+                cfail('struct')
+            fs = P.structs[sid][0]
+            if not nodup(order) or len(order) != len(fs) or any(i >= len(fs) for i in order):
+                cfail('struct fields')
+            return ('struct', sid), self.tys(G, I, args, [fs[i] for i in order])
+        if k == 'mkenum':
+            _, eid, kk, args = e
+            if eid >= len(P.enums) or kk >= len(P.enums[eid]):
+                cfail('enum')
+            return ('enum', eid), self.tys(G, I, args, P.enums[eid][kk])
+        if k == 'unbox':
+            t, I1 = self.ty(K, G, I, e[1])
+            if t[0] != 'box':
+                cfail('unbox of a non-box')
+            return t[1], I1
+        if k == 'box':
+            t, I1 = self.ty(K, G, I, e[1])
+            return ('box', t), I1
+        if k == 'call':
+            _, f, args = e
+            if f >= len(P.fns):
+                cfail('fn')
+            ps, ret, _ = P.fns[f]
+            return ret, self.tys(G, I, args, ps)
+        if k == 'ite':
+            tc, I0 = self.ty(K, G, I, e[1])
+            if tc != T_BOOL:
+                cfail('cond')
+            t1, I1 = self.ty(K, G, I0, e[2])
+            t2, I2 = self.ty(K, G, I0, e[3])
+            if t1 != t2:
+                cfail('branches')
+            return t1, I1 & I2
+        if k == 'let':
+            _, x, T, init, body = e
+            if x in G:
+                cfail('slot reused')
+            t, I1 = self.ty(K, G, I, init)
+            if t != T:
+                cfail('let type')
+            G2 = dict(G)
+            G2[x] = T
+            r, I2 = self.ty(K, G2, I1 | {x}, body)
+            return r, I2 - {x}
+        if k == 'seq':
+            _, I1 = self.ty(K, G, I, e[1])
+            return self.ty(K, G, I1, e[2])
+        if k == 'assign':
+            _, x, path, rhs = e
+            if x not in G:
+                cfail('assign to unknown')
+            T = path_ty(P, G[x], path)
+            t, I1 = self.ty(K, G, I, rhs)
+            if t != T:
+                cfail('assign type')
+            if path == ():
+                return T_UNIT, I1 | {x}
+            if x not in I1:
+                cfail('assignment to a part of a moved variable')
+            return T_UNIT, I1
+        if k == 'print':
+            t, I1 = self.ty(K, G, I, e[1])
+            if t[0] not in ('int', 'bool'):
+                cfail('print')
+            return T_UNIT, I1
+        if k == 'match':
+            _, slot, path, arms = e
+            if slot not in G or slot not in I:
+                cfail('match on a moved or unknown variable')
+            t = path_ty(P, G[slot], path)
+            if t[0] != 'enum':
+                cfail('match on a non-enum')
+            vs = P.enums[t[1]]
+            if not arms_covers(arms, len(vs)):
+                cfail('match does not cover')
+            T, I2 = self.arms(K, G, I, slot, path, vs, arms)
+            return T, I2
+        if k == 'loop':
+            _, br, body = e
+            L = I
+            while True:
+                brks, conts = [], []
+                K2 = TCtl(K.ret, brks if br else None, (L, conts))
+                t, I1 = self.ty(K2, G, L, body)
+                if t != T_UNIT:
+                    cfail('loop body is not ()')
+                L2 = L & I1
+                for c in conts:
+                    L2 = L2 & c
+                if L2 == L:
+                    break
+                L = L2
+            if not br:
+                return T_NEVER, self.ALL
+            B = self.ALL
+            for b in brks:
+                B = B & b
+            return T_UNIT, B
+        if k == 'brk':
+            if K.brk is None:
+                cfail('break outside a loop')
+            K.brk.append(I)
+            return T_NEVER, self.ALL
+        if k == 'cont':
+            if K.cont is None:
+                cfail('continue outside a loop')
+            K.cont[1].append(I)
+            return T_NEVER, self.ALL
+        if k == 'ret':
+            if K.ret is None:
+                cfail('return not allowed')
+            t, _ = self.ty(K, G, I, e[1])
+            if t != K.ret:
+                cfail('return type')
+            return T_NEVER, self.ALL
+        if k == 'coerce':
+            t, I1 = self.ty(K, G, I, e[2])
+            if t != T_NEVER:
+                cfail('coerce of something that finishes')
+            return e[1], I1
+        raise ValueError(k)
+
+    def arms(self, K, G, I, slot, path, vs, a):
+        """HasArms: returns (type or None for any, inits)."""
+        if a[0] == 'nil':
+            return None, self.ALL
+        if a[0] == 'wild':
+            return self.ty(K, G, I, a[1])
+        _, kk, mv, bs, body, rest = a
+        if kk >= len(vs):
+            cfail('variant')
+        Fs = vs[kk]
+        # ArmOk
+        if any(i >= len(Fs) for i, _ in bs):
+            cfail('field')
+        if any(x in G for _, x in bs):
+            cfail('pattern variable not fresh')
+        if not nodup([x for _, x in bs]):
+            cfail('pattern variables not distinct')
+        if not mv and any(not is_copy(Fs[i]) for i, _ in bs):
+            cfail('binding a non-Copy field without moving')
+        if mv:
+            if path != () or not nodup([i for i, _ in bs]) or \
+                    any(not is_copy(Fs[i]) and i not in [j for j, _ in bs] for i in range(len(Fs))):
+                cfail('moving arm leaves something behind')
         G2 = dict(G)
-        G2[x] = T
-        r, I2 = has_ty(P, G2, I1 | {x}, body)
-        return r, I2 - {x}
-    if k == 'seq':
-        _, I1 = has_ty(P, G, I, e[1])
-        return has_ty(P, G, I1, e[2])
-    if k == 'assign':
-        _, x, path, rhs = e
-        if x not in G:
-            cfail('assign to unknown')
-        T = path_ty(P, G[x], path)
-        t, I1 = has_ty(P, G, I, rhs)
-        if t != T:
-            cfail('assign type')
-        if path == ():
-            return rsast.T_UNIT, I1 | {x}
-        if x not in I1:
-            cfail('assignment to a field of a moved variable')
-        return rsast.T_UNIT, I1
-    if k == 'print':
-        t, I1 = has_ty(P, G, I, e[1])
-        if t[0] not in ('int', 'bool'):
-            cfail('print')
-        return rsast.T_UNIT, I1
-    raise ValueError(k)
+        for i, x in bs:
+            G2[x] = Fs[i]
+        bound = {x for _, x in bs}
+        I_in = frozenset(y for y in self.ALL if y in bound or (y in I and not (mv and y == slot)))
+        T1, I1 = self.ty(K, G2, I_in, body)
+        T2, I2 = self.arms(K, G, I, slot, path, vs, rest)
+        if T2 is not None and T1 != T2:
+            cfail('arms differ')
+        return T1, (I1 - bound) & I2
+
+
+def arms_covers(a, n):
+    variants = []
+    wild = False
+    while a[0] == 'cons':
+        variants.append(a[1])
+        a = a[5]
+    if a[0] == 'wild':
+        wild = True
+    return wild or (bool(variants) and all(k in variants for k in range(n)))
 
 
 def keeps_self(e):
     k = e[0]
-    if k in ('int', 'bool', 'unit', 'copy'):
+    if k in ('int', 'bool', 'unit', 'copy', 'brk', 'cont'):
         return True
     if k == 'move':
         return e[1] != 0
     if k in ('un',):
         return keeps_self(e[2])
-    if k in ('box', 'print'):
+    if k in ('box', 'unbox', 'print', 'ret'):
         return keeps_self(e[1])
-    if k == 'bin':
+    if k in ('loop', 'coerce'):
+        return keeps_self(e[2])
+    if k in ('bin',):
         return keeps_self(e[2]) and keeps_self(e[3])
     if k == 'seq':
         return keeps_self(e[1]) and keeps_self(e[2])
     if k == 'let':
         return keeps_self(e[3]) and keeps_self(e[4])
-    if k in ('mk',):
+    if k in ('mk', 'mkenum'):
         return all(keeps_self(a) for a in e[3])
     if k == 'call':
         return all(keeps_self(a) for a in e[2])
@@ -604,23 +1226,41 @@ def keeps_self(e):
         return keeps_self(e[1]) and keeps_self(e[2]) and keeps_self(e[3])
     if k == 'assign':
         return (e[1] != 0 or e[2] != ()) and keeps_self(e[3])
+    if k == 'match':
+        x = e[1]
+        a = e[3]
+        while a[0] == 'cons':
+            if (a[2] and x == 0) or not keeps_self(a[4]):
+                return False
+            a = a[5]
+        if a[0] == 'wild':
+            return keeps_self(a[1])
+        return True
     raise ValueError(k)
+
+
+def nslots(body, nparams):
+    acc = [nparams]
+    max_slot(body, acc)
+    return acc[0] + 2
 
 
 def check(P):
     for ps, ret, body in P.fns:
+        C = Checker(P, nslots(body, len(ps)))
         G = {i: t for i, t in enumerate(ps)}
-        t, _ = has_ty(P, G, frozenset(range(len(ps))), body)
+        t, _ = C.ty(TCtl(ret, None, None), G, frozenset(range(len(ps))), body)
         if t != ret:
             cfail('return type')
     for sid, (_, body) in enumerate(P.structs):
         if body is not None:
-            t, _ = has_ty(P, {0: ('struct', sid)}, frozenset([0]), body)
-            if t != rsast.T_UNIT:
+            C = Checker(P, nslots(body, 1))
+            t, _ = C.ty(TCtl(T_UNIT, None, None), {0: ('struct', sid)}, frozenset([0]), body)
+            if t != T_UNIT:
                 cfail('drop body type')
             if not keeps_self(body):
                 cfail('drop body moves self')
-    if P.main >= len(P.fns) or P.fns[P.main][0] != [] or P.fns[P.main][1] != rsast.T_UNIT:
+    if P.main >= len(P.fns) or P.fns[P.main][0] != [] or P.fns[P.main][1] != T_UNIT:
         cfail('main')
 
 
@@ -637,6 +1277,13 @@ class Timeout(Exception):
 
 class Stuck(Exception):
     pass
+
+
+class Exit(Exception):
+    """Out.exit: kind 'brk', 'cont' or 'ret' (with a value)."""
+    def __init__(self, kind, v=None):
+        Exception.__init__(self, kind)
+        self.kind, self.v = kind, v
 
 
 BUGS = {
@@ -675,7 +1322,12 @@ def bug_levels(name):
 
 
 def needs_drop(v):
-    return v[0] in ('struct', 'box')
+    """Val.needsDrop"""
+    return v[0] in ('struct', 'enum', 'box')
+
+
+def val_is_copy(v):
+    return v[0] in ('int', 'bool', 'unit')
 
 
 class Machine:
@@ -773,6 +1425,7 @@ class Machine:
 
     # ---- handlers
     def call(self, n, f, vs):
+        """(handlers P n).call f vs"""
         if n == 0:
             raise Timeout()
         if f >= len(self.P.fns):
@@ -780,14 +1433,25 @@ class Machine:
         ps, _, body = self.P.fns[f]
         if len(vs) != len(ps):
             raise Stuck()
+        H = n - 1
         env = {i: ('live', v) for i, v in enumerate(vs)}
-        r = self.eval(n - 1, env, body)
+        leftover = None
+        try:
+            r = self.eval(H, env, body)
+        except Exit as ex:
+            if ex.kind == 'ret':        # M.catchReturn
+                r = ex.v
+            else:
+                leftover = ex           # M.ensure still cleans up, then M.runIn: stuck
+                r = None
         order = range(len(ps)) if 'params_first_to_last' in self.bugs else reversed(range(len(ps)))
         for x in order:
             if x == 0 and 'lower_forgets_param_drop' in self.bugs:
                 self.end_clean(env, x)
             else:
-                self.end_scope(n - 1, env, x)
+                self.end_scope(H, env, x)
+        if leftover is not None:
+            raise Stuck()
         return r
 
     def end_clean(self, env, x):
@@ -798,10 +1462,11 @@ class Machine:
         del env[x]
 
     def drop(self, n, v):
+        """(handlers P n).drop v"""
         if n == 0:
             if v[0] == 'hole':
                 raise Stuck()
-            if v[0] in ('int', 'bool', 'unit'):
+            if val_is_copy(v):
                 return
             raise Timeout()
         H = n - 1
@@ -815,6 +1480,9 @@ class Machine:
             return
         if k == 'hole':
             raise Stuck()
+        if k == 'enum':
+            self.drop_all(H, v[3])
+            return
         sid, fs = v[1], v[2]
         body = self.P.structs[sid][1] if sid < len(self.P.structs) else None
         if body is None:
@@ -837,11 +1505,17 @@ class Machine:
             self.drop(H, v)
 
     def run_drop_impl(self, H, body, self_v):
+        """runDropImpl: M.runIn (catchReturn body; drop the result; takeSlot 0)."""
         env = {0: ('live', self_v)}
-        r = self.eval(H, env, body)
+        try:
+            r = self.eval(H, env, body)
+        except Exit as ex:
+            if ex.kind != 'ret':
+                raise Stuck()
+            r = ex.v
         self.drop(H, r)
         s = env.get(0)
-        if s is None or s[0] != 'live':
+        if s is None or s == 'moved':
             raise Stuck()
         env[0] = 'moved'
         return s[1]
@@ -854,6 +1528,18 @@ class Machine:
         del env[x]
         if s != 'moved':
             self.drop(H, s[1])
+
+    def declare(self, env, x, v):
+        if x in env:
+            raise Stuck()
+        env[x] = ('live', v)
+
+    def take_slot(self, env, x):
+        s = env.get(x)
+        if s is None or s == 'moved':
+            raise Stuck()
+        env[x] = 'moved'
+        return s[1]
 
     def assign_to(self, H, env, slot, path, v):
         s = env.get(slot)
@@ -876,6 +1562,26 @@ class Machine:
             raise Stuck()
         env[slot] = ('live', new)
 
+    def ensure(self, H, run, cleanup):
+        """M.ensure: cleanup after a normal result or an exit, not after a
+        panic, a timeout or stuck."""
+        try:
+            r = run()
+        except Exit:
+            cleanup()
+            raise
+        cleanup()
+        return r
+
+    def no_exit(self, H, env, e):
+        try:
+            return self.eval(H, env, e)
+        except Exit:
+            raise Stuck()
+
+    def eval_args(self, H, env, args):
+        return [self.no_exit(H, env, a) for a in args]
+
     # ---- the evaluator
     def eval(self, H, env, e):
         k = e[0]
@@ -890,33 +1596,29 @@ class Machine:
             if s is None or s == 'moved':
                 raise Stuck()
             w = self.read(s[1], e[2])
-            if w is None or w[0] not in ('int', 'bool', 'unit'):
+            if w is None or not val_is_copy(w):
                 raise Stuck()
             return w
         if k == 'move':
-            s = env.get(e[1])
-            if s is None or s == 'moved':
-                raise Stuck()
-            env[e[1]] = 'moved'
-            return s[1]
+            return self.take_slot(env, e[1])
         if k == 'un':
             return self.eval_un(e[1], self.eval(H, env, e[2]))
         if k == 'bin':
             if 'right_operand_first' in self.bugs:
-                w = self.eval(H, env, e[3])
-                v = self.eval(H, env, e[2])
+                w = self.no_exit(H, env, e[3])
+                v = self.no_exit(H, env, e[2])
             else:
-                v = self.eval(H, env, e[2])
-                w = self.eval(H, env, e[3])
+                v = self.no_exit(H, env, e[2])
+                w = self.no_exit(H, env, e[3])
             return self.eval_bin(e[1], v, w)
         if k == 'mk':
             _, sid, order, args = e
             if 'fields_decl_order' in self.bugs:
                 vals = [None] * len(args)
                 for i in sorted(range(len(args)), key=lambda j: order[j]):
-                    vals[i] = self.eval(H, env, args[i])
+                    vals[i] = self.no_exit(H, env, args[i])
             else:
-                vals = [self.eval(H, env, a) for a in args]
+                vals = self.eval_args(H, env, args)
             if len(order) != len(vals):
                 raise Stuck()
             fs = [None] * len(vals)
@@ -927,15 +1629,22 @@ class Machine:
             if any(f is None for f in fs):
                 raise Stuck()
             return ('struct', sid, tuple(fs))
+        if k == 'mkenum':
+            return ('enum', e[1], e[2], tuple(self.eval_args(H, env, e[3])))
         if k == 'box':
             return ('box', self.eval(H, env, e[1]))
+        if k == 'unbox':
+            v = self.eval(H, env, e[1])
+            if v[0] != 'box':
+                raise Stuck()
+            return v[1]
         if k == 'call':
             args = e[2]
             if 'args_right_to_left' in self.bugs:
-                vs = [self.eval(H, env, a) for a in reversed(args)]
+                vs = [self.no_exit(H, env, a) for a in reversed(args)]
                 vs.reverse()
             else:
-                vs = [self.eval(H, env, a) for a in args]
+                vs = self.eval_args(H, env, args)
             return self.call(H, e[1], vs)
         if k == 'ite':
             c, t, f = e[1], e[2], e[3]
@@ -962,15 +1671,10 @@ class Machine:
                 return self.eval_spine(H, env, e)
             _, x, _, init, body = e
             v = self.eval(H, env, init)
-            if x in env:
-                raise Stuck()
-            env[x] = ('live', v)
-            r = self.eval(H, env, body)
+            self.declare(env, x, v)
             if 'lower_forgets_scope_drop' in self.bugs:
-                self.end_clean(env, x)
-            else:
-                self.end_scope(H, env, x)
-            return r
+                return self.ensure(H, lambda: self.eval(H, env, body), lambda: self.end_clean(env, x))
+            return self.ensure(H, lambda: self.eval(H, env, body), lambda: self.end_scope(H, env, x))
         if k == 'seq':
             v = self.eval(H, env, e[1])
             if 'flatten_forgets_discard' in self.bugs and needs_drop(v):
@@ -1011,34 +1715,100 @@ class Machine:
             else:
                 raise Stuck()
             return ('unit',)
+        if k == 'match':
+            _, slot, path, arms = e
+            s = env.get(slot)
+            if s is None or s == 'moved':
+                raise Stuck()
+            v = self.read(s[1], path)
+            if v is None or v[0] != 'enum':
+                raise Stuck()
+            return self.eval_arms(H, env, slot, path, v[2], v[3], arms)
+        if k == 'loop':
+            body = e[2]
+            for _ in range(H):          # M.rounds with H.rounds = H
+                try:
+                    v = self.eval(H, env, body)
+                    if v != ('unit',):
+                        raise Stuck()
+                except Exit as ex:
+                    if ex.kind == 'cont':
+                        continue
+                    if ex.kind == 'brk':
+                        return ('unit',)
+                    raise
+            raise Timeout()
+        if k == 'brk':
+            raise Exit('brk')
+        if k == 'cont':
+            raise Exit('cont')
+        if k == 'ret':
+            v = self.eval(H, env, e[1])
+            raise Exit('ret', v)
+        if k == 'coerce':
+            self.eval(H, env, e[2])
+            raise Stuck()
         raise ValueError(k)
+
+    def eval_arms(self, H, env, slot, path, kk, fs, a):
+        while True:
+            if a[0] == 'nil':
+                raise Stuck()
+            if a[0] == 'wild':
+                return self.eval(H, env, a[1])
+            _, k2, mv, bs, body, rest = a
+            if k2 == kk:
+                self.open_arm(env, slot, path, fs, mv, bs)
+
+                def close():
+                    for _, x in reversed(bs):
+                        self.end_scope(H, env, x)
+                return self.ensure(H, lambda: self.eval(H, env, body), close)
+            a = rest
+
+    def open_arm(self, env, slot, path, fs, mv, bs):
+        if mv:
+            bound = [i for i, _ in bs]
+            takes = all(i in bound or not needs_drop(fs[i]) for i in range(len(fs)))
+            if not (path == () and takes and nodup(bound)):
+                raise Stuck()
+            self.take_slot(env, slot)
+        for i, x in bs:
+            if i >= len(fs):
+                raise Stuck()
+            v = fs[i]
+            if not (mv or val_is_copy(v)):
+                raise Stuck()
+            self.declare(env, x, v)
 
     def eval_spine(self, H, env, e):
         """Seeded bug: the variables of a chain of `let`s (one block) are
         dropped first to last when the chain ends."""
         declared = []
-        while True:
-            if e[0] == 'let':
-                _, x, _, init, body = e
-                v = self.eval(H, env, init)
-                if x in env:
-                    raise Stuck()
-                env[x] = ('live', v)
-                declared.append(x)
-                e = body
-            elif e[0] == 'seq':
-                v = self.eval(H, env, e[1])
-                if 'flatten_forgets_discard' in self.bugs and needs_drop(v):
-                    raise Stuck()
-                if 'stmt_value_not_dropped' not in self.bugs:
-                    self.drop(H, v)
-                e = e[2]
-            else:
-                r = self.eval(H, env, e)
-                break
-        for x in declared:
-            self.end_scope(H, env, x)
-        return r
+
+        def run():
+            nonlocal e
+            while True:
+                if e[0] == 'let':
+                    _, x, _, init, body = e
+                    v = self.eval(H, env, init)
+                    self.declare(env, x, v)
+                    declared.append(x)
+                    e = body
+                elif e[0] == 'seq':
+                    v = self.eval(H, env, e[1])
+                    if 'flatten_forgets_discard' in self.bugs and needs_drop(v):
+                        raise Stuck()
+                    if 'stmt_value_not_dropped' not in self.bugs:
+                        self.drop(H, v)
+                    e = e[2]
+                else:
+                    return self.eval(H, env, e)
+
+        def cleanup():
+            for x in declared:
+                self.end_scope(H, env, x)
+        return self.ensure(H, run, cleanup)
 
 
 def run(P, fuel, bugs=()):
@@ -1051,7 +1821,7 @@ def run(P, fuel, bugs=()):
         return 'panic', m.trace
     except Timeout:
         return 'timeout', m.trace
-    except Stuck:
+    except (Stuck, Exit):
         return 'stuck', m.trace
 
 
