@@ -70,3 +70,15 @@ runs. Decision: keep the rule, and list it in `milestone-2.md`.
 
 The parser turns it into a `match` with an arm after `_`, which the rules refuse. rustc
 accepts it with a warning. Decision: keep the rule and list it in `milestone-2.md`.
+
+## Second review (p8-1, p8-2, 2026-12-17): no rule changed
+
+The review (`spec-review-2.md`) compared 194 programs with rustc at all three levels and
+found none that we accept and rustc rejects, and none that behaves differently.
+
+- p8-1: `mut _` and the difference between `V` and `V()` are, like w8-7, the parser's duty.
+  A proof about the parser and printer has to exclude `mut _`.
+- p8-2: the missing restrictions are now listed in `milestone-2.md`. No change of rules.
+- Wording notes R1, R2, R4 and R6 to R15 are applied, or were already covered by a comment.
+  Only comments changed. R3 (an inductive type instead of two booleans) and R5 (two
+  functions named `takesAll`) are not: the comments explain both well enough.

@@ -33,15 +33,25 @@ iterators; moving out of a struct field.
 4. **No early exit out of an operand, argument or field initializer**, as in
    `f(a, return)`. Rust then drops the arguments that are already computed.
 5. A loop may go around at most as often as there is fuel (default 100,000); after that a
-   run is reported as out of fuel, not as finished.
+   run is reported as out of fuel, not as finished. Each loop counts for itself, so nested
+   loops can run for a very long time before they run out.
 6. Inference still goes left to right, with one exception: in `0..n`, the `0` gets the type
-   of `n`.
-
+   of `n`. So `let x = if c { return 9 } else { 255 }; x` in a function that gives a `u8` is
+   rejected: the `255` is already an `i32`.
 7. Code that can never run, after `return`, `break` or `continue`, is still checked for use
-   after move. rustc checks only its types (see `spec-issues/p3-1.md`).
-
+   after move. rustc checks only its types (`spec-issues/p3-1.md`).
 8. `if let _ = e` and `while let _ = e` are rejected (`spec-issues/p1-1.md`). rustc accepts
    them with a warning.
+9. More that rustc accepts and we reject, found by the review (`spec-issues/p8-2.md`). None
+   of it is common in real code:
+   - exits in odd places: `let x = return;`, `Box::new(return)`, `0..(return)`, and
+     `x = return 5;` as the last statement of a function that gives a value;
+   - `match x { _ => .. }` when `x` has been moved;
+   - using `x` in any arm of `match *x` when some arm moves, and `*x = ..` after `*x` was
+     moved out;
+   - an integer `match` without `_`, even if it lists every value; an arm that can never be
+     reached, because it repeats another or follows `_`;
+   - enums without variants, and variants with empty parentheses, `V()`.
 
 ## How it is defined
 

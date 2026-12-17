@@ -2,7 +2,7 @@ import RustSpec.Spec.Elab
 import RustSpec.Spec.Typing
 import RustSpec.Spec.Flat
 /-!
-# What milestone 1 proves
+# What is proved about the compiler
 
 SPEC FILE. Frozen: see "Changing the spec" in docs/milestone-1.md.
 
