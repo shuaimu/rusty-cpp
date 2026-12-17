@@ -14,7 +14,8 @@
 #   --standin   the Python transcription of the spec (difftest/standin)
 #
 # Exit status 0 only if every part passes. Failures are shrunk and saved to
-# difftest/failures/. TMPDIR must be a scratch directory; /tmp is never used.
+# difftest/failures/. Scratch files go to $TMPDIR, or to difftest/work/
+# (git-ignored) if TMPDIR is unset or under /tmp: /tmp is never used.
 set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 ROOT="$(dirname "$HERE")"
@@ -32,8 +33,8 @@ for arg in "$@"; do
 done
 
 if [ -z "${TMPDIR:-}" ] || [ "${TMPDIR#/tmp}" != "$TMPDIR" ]; then
-  echo "run.sh: set TMPDIR to a scratch directory (not /tmp)" >&2
-  exit 2
+  export TMPDIR="$HERE/work"
+  echo "run.sh: scratch files go to $TMPDIR"
 fi
 mkdir -p "$TMPDIR"
 
