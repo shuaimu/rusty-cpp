@@ -677,4 +677,496 @@ private def newP (boxed : Bool) : SExpr :=
 
 end Elab.Examples
 
+/-! ## Examples for milestone 2
+
+Each program was compiled and run with rustc 1.95.0 and the flags of
+`docs/milestone-1.md`; the expected output in each `#guard` is what the rustc binary
+printed (oldest first here). The Rust source is in the comment above each test. -/
+namespace Elab.Tests
+open Surface
+
+private def n (k : Nat) : SExpr := .int false k none
+private def ng (k : Nat) : SExpr := .int true k none
+private def x (s : String) : SExpr := .place (.var s)
+private def fx (s f : String) : SExpr := .place (.field (.var s) f)
+private def dx (s : String) : SExpr := .place (.deref (.var s))
+private def bin (o : BinOp) (a b : SExpr) : SExpr := .bin (.op o) a b
+private def pr (e : SExpr) : SExpr := .print e
+private def sargs : List SExpr → SArgs | [] => .nil | e :: es => .cons e (sargs es)
+private def call (f : String) (es : List SExpr) : SExpr := .call f (sargs es)
+private def vr (e v : String) (es : List SExpr) : SExpr := .variant e v (sargs es)
+private def D (k : SExpr) : SExpr := .structLit "D" (.cons "id" k .nil)
+private def tD : STy := .named "D"
+private def opA (o : BinOp) (v : String) (e : SExpr) : SExpr := .opAssign o (.var v) e
+private def asg (v : String) (e : SExpr) : SExpr := .assign (.var v) e
+
+/-- Statements: `.l m x ty e` is a `let`, `.s e` is `e;`, `.ns e` is `e` without `;`. -/
+private inductive St | l (m : Bool) (x : String) (ty : Option STy) (e : SExpr) | s (e : SExpr) | ns (e : SExpr)
+private def blk : List St → Option SExpr → SBlock
+  | [], none => .nil
+  | [], some e => .tail e
+  | .l m x ty e :: r, t => .letS m x ty e (blk r t)
+  | .s e :: r, t => .stmt true e (blk r t)
+  | .ns e :: r, t => .stmt false e (blk r t)
+private def bl (ss : List St) (t : Option SExpr := none) : SExpr := .block (blk ss t)
+private def fn (name : String) (ps : List (String × STy)) (ret : STy) (ss : List St)
+    (t : Option SExpr := none) : SItem :=
+  .fn name (ps.map fun (x, ty) => ⟨false, x, ty⟩) ret (blk ss t)
+private def main (ss : List St) (t : Option SExpr := none) : SItem := fn "main" [] .unit ss t
+
+private def pv (e v : String) (bs : List (Option String)) : SPat := .variant e v (bs.map (⟨false, ·⟩))
+private def sarms : List (SPat × SExpr) → SArms
+  | [] => .nil
+  | (p, e) :: r => .cons p e (sarms r)
+private def mtch (s : SExpr) (as : List (SPat × SExpr)) : SExpr := .matchE s (sarms as)
+/-- `if let p = s {t} else {e}`, as the parser reads it. -/
+private def ifLet (p : SPat) (s : SExpr) (t e : SBlock) : SExpr := mtch s [(p, .block t), (.wild, .block e)]
+/-- `while let p = s {b}`, as the parser reads it. -/
+private def whileLet (p : SPat) (s : SExpr) (b : SBlock) : SExpr :=
+  .loop (.tail (mtch s [(p, .block b), (.wild, .brk)]))
+private def forIn (v : Option String) (a b : SExpr) (body : SBlock) (m := false) : SExpr :=
+  .forE ⟨m, v⟩ a b body
+
+/-- `struct D { id: i32 }` whose `Drop` prints `self.id`. -/
+private def structD : List SItem :=
+  [.struct "D" [("id", .int .i32)], .dropImpl "D" (blk [.s (pr (fx "self" "id"))] none)]
+
+private def run (p : SProgram) (fuel : Nat := 1000) : Option Obs := (elaborate p).map (Core.run fuel)
+/-- A run that finished and printed these integers, oldest first. -/
+private def done (l : List Int) : Option Obs := some (.done (l.reverse.map .int))
+private def panicked (l : List Int) : Option Obs := some (.panic (l.reverse.map .int))
+
+/-! ### Enums and `match` -/
+
+/- e01
+enum E { A, B(i32, bool), C(u8) }
+fn show(e: E) -> i32 {
+    match e { E::A => 1, E::B(n, b) => { if b { n } else { -n } } E::C(_) => 3 }
+}
+fn main() { println!("{}", show(E::A)); println!("{}", show(E::B(5, false)));
+            println!("{}", show(E::C(7))); }
+rustc: 1 -5 3 -/
+private def enumE : SItem := .enum "E" [("A", []), ("B", [.int .i32, .bool]), ("C", [.int .u8])]
+#guard run [enumE,
+  fn "show" [("e", .named "E")] (.int .i32) [] (some (mtch (x "e")
+    [(pv "E" "A" [], n 1),
+     (pv "E" "B" [some "n", some "b"],
+       bl [] (some (.ite (x "b") (blk [] (some (x "n"))) (blk [] (some (.un .neg (x "n"))))))),
+     (pv "E" "C" [none], n 3)])),
+  main [.s (pr (call "show" [vr "E" "A" []])), .s (pr (call "show" [vr "E" "B" [n 5, .bool false]])),
+    .s (pr (call "show" [vr "E" "C" [n 7]]))]] = done [1, -5, 3]
+
+/- e06: moving and non-moving arms on a variable.
+enum E { A(i32), B(D, i32), C }
+fn main() {
+    let e = E::B(D { id: 1 }, 2);
+    match e { E::A(n) => println!("{}", n), E::B(d, n) => { println!("{}", n); } E::C => println!("{}", 0), }
+    println!("{}", 100);
+    let f = E::B(D { id: 3 }, 4);
+    match f { E::A(n) => println!("{}", n), E::B(_, n) => println!("{}", n), E::C => {} }
+    println!("{}", 101);
+    let g = E::A(5);
+    match g { E::B(d, _) => println!("{}", 6), _ => println!("{}", 7) }
+    println!("{}", 102);
+}
+rustc: 2 1 100 4 101 7 102 3 (`f` was not moved: its `D` is dropped at the end) -/
+private def enumE2 : SItem := .enum "E" [("A", [.int .i32]), ("B", [tD, .int .i32]), ("C", [])]
+#guard run (structD ++ [enumE2, main
+  [.l false "e" none (vr "E" "B" [D (n 1), n 2]),
+   .ns (mtch (x "e") [(pv "E" "A" [some "n"], pr (x "n")),
+     (pv "E" "B" [some "d", some "n"], bl [.s (pr (x "n"))]), (pv "E" "C" [], pr (n 0))]),
+   .s (pr (n 100)),
+   .l false "f" none (vr "E" "B" [D (n 3), n 4]),
+   .ns (mtch (x "f") [(pv "E" "A" [some "n"], pr (x "n")),
+     (pv "E" "B" [none, some "n"], pr (x "n")), (pv "E" "C" [], bl [])]),
+   .s (pr (n 101)),
+   .l false "g" none (vr "E" "A" [n 5]),
+   .ns (mtch (x "g") [(pv "E" "B" [some "d", none], pr (n 6)), (.wild, pr (n 7))]),
+   .s (pr (n 102))]]) = done [2, 1, 100, 4, 101, 7, 102, 3]
+
+/- e07: the variables of an arm are dropped last one first, on a variable and on a call.
+enum P { Two(D, D), Three(D, i32, D) }
+fn mk() -> P { P::Two(D { id: 3 }, D { id: 4 }) }
+fn main() {
+    let p = P::Two(D { id: 1 }, D { id: 2 });
+    match p { P::Two(a, b) => { println!("{}", 0); } P::Three(a, _, c) => {} }
+    match mk() { P::Two(a, b) => { println!("{}", 10); } P::Three(a, _, c) => {} }
+    let q = P::Three(D { id: 5 }, 6, D { id: 7 });
+    match q { P::Two(a, b) => {} P::Three(x, n, y) => { println!("{}", n); } }
+    println!("{}", 99);
+}
+rustc: 0 2 1 10 4 3 6 7 5 99 -/
+#guard run (structD ++ [.enum "P" [("Two", [tD, tD]), ("Three", [tD, .int .i32, tD])],
+  fn "mk" [] (.named "P") [] (some (vr "P" "Two" [D (n 3), D (n 4)])),
+  main
+  [.l false "p" none (vr "P" "Two" [D (n 1), D (n 2)]),
+   .ns (mtch (x "p") [(pv "P" "Two" [some "a", some "b"], bl [.s (pr (n 0))]),
+     (pv "P" "Three" [some "a", none, some "c"], bl [])]),
+   .ns (mtch (call "mk" []) [(pv "P" "Two" [some "a", some "b"], bl [.s (pr (n 10))]),
+     (pv "P" "Three" [some "a", none, some "c"], bl [])]),
+   .l false "q" none (vr "P" "Three" [D (n 5), n 6, D (n 7)]),
+   .ns (mtch (x "q") [(pv "P" "Two" [some "a", some "b"], bl []),
+     (pv "P" "Three" [some "x", some "n", some "y"], bl [.s (pr (x "n"))])]),
+   .s (pr (n 99))]]) = done [0, 2, 1, 10, 4, 3, 6, 7, 5, 99]
+
+/- e08: `match *x`, moving (`matchUnbox`) and not (`matchPlace`).
+enum L { Nil, Cons(i32, Box<L>) }
+enum E { A(i32), B(D) }
+fn sum(l: Box<L>) -> i32 { match *l { L::Nil => 0, L::Cons(v, rest) => v + sum(rest) } }
+fn head(b: Box<L>) -> i32 { match *b { L::Nil => -1, L::Cons(v, _) => v } }
+fn main() {
+    let l = Box::new(L::Cons(1, Box::new(L::Cons(2, Box::new(L::Cons(3, Box::new(L::Nil)))))));
+    println!("{}", sum(l));
+    println!("{}", head(Box::new(L::Cons(8, Box::new(L::Nil)))));
+    let b = Box::new(E::B(D { id: 4 }));
+    match *b { E::A(n) => println!("{}", n), E::B(d) => println!("{}", 40) }
+    println!("{}", 41);
+    let c = Box::new(E::B(D { id: 5 }));
+    match *c { E::A(n) => println!("{}", n), E::B(_) => println!("{}", 50) }
+    println!("{}", 51);
+    let bb = Box::new(Box::new(E::B(D { id: 6 })));
+    match **bb { E::B(d) => println!("{}", 60), E::A(_) => {} }
+    println!("{}", 61);
+}
+rustc: 6 8 40 4 41 50 51 60 6 61 5 -/
+private def enumL : SItem := .enum "L" [("Nil", []), ("Cons", [.int .i32, .box (.named "L")])]
+private def cons (v : SExpr) (rest : SExpr) : SExpr := vr "L" "Cons" [v, .boxNew rest]
+#guard run (structD ++ [enumL, .enum "E" [("A", [.int .i32]), ("B", [tD])],
+  fn "sum" [("l", .box (.named "L"))] (.int .i32) [] (some (mtch (dx "l")
+    [(pv "L" "Nil" [], n 0),
+     (pv "L" "Cons" [some "v", some "rest"], bin .add (x "v") (call "sum" [x "rest"]))])),
+  fn "head" [("b", .box (.named "L"))] (.int .i32) [] (some (mtch (dx "b")
+    [(pv "L" "Nil" [], ng 1), (pv "L" "Cons" [some "v", none], x "v")])),
+  main
+  [.l false "l" none (.boxNew (cons (n 1) (cons (n 2) (cons (n 3) (vr "L" "Nil" []))))),
+   .s (pr (call "sum" [x "l"])),
+   .s (pr (call "head" [.boxNew (cons (n 8) (vr "L" "Nil" []))])),
+   .l false "b" none (.boxNew (vr "E" "B" [D (n 4)])),
+   .ns (mtch (dx "b") [(pv "E" "A" [some "n"], pr (x "n")), (pv "E" "B" [some "d"], pr (n 40))]),
+   .s (pr (n 41)),
+   .l false "c" none (.boxNew (vr "E" "B" [D (n 5)])),
+   .ns (mtch (dx "c") [(pv "E" "A" [some "n"], pr (x "n")), (pv "E" "B" [none], pr (n 50))]),
+   .s (pr (n 51)),
+   .l false "bb" none (.boxNew (.boxNew (vr "E" "B" [D (n 6)]))),
+   .ns (mtch (.place (.deref (.deref (.var "bb")))) [(pv "E" "B" [some "d"], pr (n 60)),
+     (pv "E" "A" [none], bl [])]),
+   .s (pr (n 61))]]) = done [6, 8, 40, 4, 41, 50, 51, 60, 6, 61, 5]
+
+/- e09: recursion over a list, and `while let` walking down one.
+enum List { Nil, Cons(i32, Box<List>) }
+fn build(n: i32) -> List { if n == 0 { List::Nil } else { List::Cons(n, Box::new(build(n - 1))) } }
+fn sum(l: List) -> i32 { match l { List::Nil => 0, List::Cons(v, rest) => v + sum(*rest) } }
+fn len(l: List) -> i32 {
+    let mut n = 0;
+    let mut cur = l;
+    while let List::Cons(_, rest) = cur { n += 1; cur = *rest; }
+    n
+}
+fn main() { println!("{}", sum(build(10))); println!("{}", len(build(7))); }
+rustc: 55 7 -/
+private def listProg : SProgram :=
+  [.enum "List" [("Nil", []), ("Cons", [.int .i32, .box (.named "List")])],
+   fn "build" [("n", .int .i32)] (.named "List") [] (some (.ite (bin .eq (x "n") (n 0))
+     (blk [] (some (vr "List" "Nil" [])))
+     (blk [] (some (vr "List" "Cons" [x "n", .boxNew (call "build" [bin .sub (x "n") (n 1)])]))))),
+   fn "sum" [("l", .named "List")] (.int .i32) [] (some (mtch (x "l")
+     [(pv "List" "Nil" [], n 0),
+      (pv "List" "Cons" [some "v", some "rest"], bin .add (x "v") (call "sum" [dx "rest"]))])),
+   fn "len" [("l", .named "List")] (.int .i32)
+     [.l true "n" none (n 0), .l true "cur" none (x "l"),
+      .ns (whileLet (pv "List" "Cons" [none, some "rest"]) (x "cur")
+        (blk [.s (opA .add "n" (n 1)), .s (asg "cur" (dx "rest"))] none))] (some (x "n")),
+   main [.s (pr (call "sum" [call "build" [n 10]])), .s (pr (call "len" [call "build" [n 7]]))]]
+#guard run listProg = done [55, 7]
+
+/- e11: `match` on integers.
+fn name(n: i32) -> i32 { match n { 0 => 100, 1 => 200, -1 => 300, _ => n * 2 } }
+fn main() {
+    for i in -2..3 { println!("{}", name(i)); }
+    let b: u8 = 7;
+    match b % 3 { 0 => println!("{}", 0), 1 => println!("{}", 1), _ => println!("{}", 2) }
+    let big: u64 = 18446744073709551615;
+    match big { 18446744073709551615 => println!("{}", true), _ => println!("{}", false) }
+}
+rustc: -4 300 100 200 4 1 true -/
+#guard run [fn "name" [("n", .int .i32)] (.int .i32) [] (some (mtch (x "n")
+    [(.int false 0, n 100), (.int false 1, n 200), (.int true 1, n 300),
+     (.wild, bin .mul (x "n") (n 2))])),
+  main [.ns (forIn (some "i") (ng 2) (n 3) (blk [.s (pr (call "name" [x "i"]))] none)),
+    .l false "b" (some (.int .u8)) (n 7),
+    .ns (mtch (bin .rem (x "b") (n 3)) [(.int false 0, pr (n 0)), (.int false 1, pr (n 1)),
+      (.wild, pr (n 2))]),
+    .l false "big" (some (.int .u64)) (n 18446744073709551615)]
+    (some (mtch (x "big") [(.int false 18446744073709551615, pr (.bool true)),
+      (.wild, pr (.bool false))]))]
+  = some (.done [.bool true, .int 1, .int 4, .int 200, .int 100, .int 300, .int (-4)])
+
+/- e13: `if let` on a variable and on a call (the parser reads it as a `match`).
+enum E { A(i32), B(D), C }
+fn mk(k: i32) -> E { if k == 0 { E::A(1) } else if k == 1 { E::B(D { id: 2 }) } else { E::C } }
+fn main() {
+    let e = mk(0);
+    if let E::A(n) = e { println!("{}", n); } else { println!("{}", 0); }
+    if let E::B(d) = mk(1) { println!("{}", 20); } else { println!("{}", 21); }
+    println!("{}", 99);
+}
+rustc: 1 20 2 99 -/
+private def enumE3 : SItem := .enum "E" [("A", [.int .i32]), ("B", [tD]), ("C", [])]
+private def mkE3 : SItem := fn "mk" [("k", .int .i32)] (.named "E") [] (some (.ite (bin .eq (x "k") (n 0))
+    (blk [] (some (vr "E" "A" [n 1])))
+    (blk [] (some (.ite (bin .eq (x "k") (n 1)) (blk [] (some (vr "E" "B" [D (n 2)])))
+      (blk [] (some (vr "E" "C" []))))))))
+#guard run (structD ++ [enumE3, mkE3, main
+  [.l false "e" none (call "mk" [n 0]),
+   .ns (ifLet (pv "E" "A" [some "n"]) (x "e") (blk [.s (pr (x "n"))] none) (blk [.s (pr (n 0))] none)),
+   .ns (ifLet (pv "E" "B" [some "d"]) (call "mk" [n 1]) (blk [.s (pr (n 20))] none)
+     (blk [.s (pr (n 21))] none)),
+   .s (pr (n 99))]]) = done [1, 20, 2, 99]
+/- Not accepted, although rustc accepts it (rustc: 30 99): the temporary `mk(2)` may hold
+an `E::B`, which an arm that does not take its `D` would leave behind (`owned`).
+    if let E::A(n) = mk(2) { println!("{}", n); } else { println!("{}", 30); } -/
+#guard run (structD ++ [enumE3, mkE3, main
+  [.ns (ifLet (pv "E" "A" [some "n"]) (call "mk" [n 2]) (blk [.s (pr (x "n"))] none)
+     (blk [.s (pr (n 30))] none)),
+   .s (pr (n 99))]]) = none
+
+/- e14: `match` on a call, as the value of a block with locals and of a `let`.
+enum E { A(i32), B(D, i32), C }
+fn mk(n: i32) -> E { E::B(D { id: n }, n + 10) }
+fn t() -> i32 { let a = D { id: 1 }; match mk(2) { E::B(d, n) => n, E::A(n) => n, E::C => 0 } }
+fn main() {
+    println!("{}", t());
+    let r = match mk(3) { E::B(d, n) => { println!("{}", n); n + 1 } _ => 0 };
+    println!("{}", r);
+}
+rustc: 2 1 12 13 3 14 -/
+#guard run (structD ++ [enumE2,
+  fn "mk" [("n", .int .i32)] (.named "E") [] (some (vr "E" "B" [D (x "n"), bin .add (x "n") (n 10)])),
+  fn "t" [] (.int .i32) [.l false "a" none (D (n 1))] (some (mtch (call "mk" [n 2])
+    [(pv "E" "B" [some "d", some "n"], x "n"), (pv "E" "A" [some "n"], x "n"), (pv "E" "C" [], n 0)])),
+  main [.s (pr (call "t" [])),
+    .l false "r" none (mtch (call "mk" [n 3])
+      [(pv "E" "B" [some "d", some "n"], bl [.s (pr (x "n"))] (some (bin .add (x "n") (n 1)))),
+       (.wild, n 0)]),
+    .s (pr (x "r"))]]) = done [2, 1, 12, 13, 3, 14]
+
+/-! ### Loops, `break`, `continue`, `return` -/
+
+/- e02: drops at `break` and at the end of each round.
+fn main() {
+    let a = D { id: 1 };
+    let mut i = 0;
+    loop {
+        let b = D { id: 10 + i };
+        let c = D { id: 20 + i };
+        i += 1;
+        if i == 2 { break; }
+        println!("{}", 100 + i);
+    }
+    println!("{}", 999);
+}
+rustc: 101 20 10 21 11 999 1 -/
+#guard run (structD ++ [main
+  [.l false "a" none (D (n 1)), .l true "i" none (n 0),
+   .ns (.loop (blk [.l false "b" none (D (bin .add (n 10) (x "i"))),
+     .l false "c" none (D (bin .add (n 20) (x "i"))),
+     .s (opA .add "i" (n 1)),
+     .ns (.ifOnly (bin .eq (x "i") (n 2)) (blk [.s .brk] none)),
+     .s (pr (bin .add (n 100) (x "i")))] none)),
+   .s (pr (n 999))]]) = done [101, 20, 10, 21, 11, 999, 1]
+
+/- e03: `for` with `continue`.
+fn main() {
+    for i in 0..4 {
+        let d = D { id: i };
+        if i % 2 == 0 { continue; }
+        let e = D { id: 10 + i };
+        println!("{}", 100 + i);
+    }
+}
+rustc: 0 101 11 1 2 103 13 3 -/
+#guard run (structD ++ [main [] (some (forIn (some "i") (n 0) (n 4)
+  (blk [.l false "d" none (D (x "i")),
+    .ns (.ifOnly (bin .eq (bin .rem (x "i") (n 2)) (n 0)) (blk [.s .cont] none)),
+    .l false "e" none (D (bin .add (n 10) (x "i"))),
+    .s (pr (bin .add (n 100) (x "i")))] none)))]) = done [0, 101, 11, 1, 2, 103, 13, 3]
+
+/- e04: drops at `return`: locals last one first, then the parameters; reading a local,
+moving one out.
+fn f(p: D, n: i32) -> i32 {
+    let a = D { id: 1 };
+    if n > 0 { let b = D { id: 2 }; return n + 10; }
+    let c = D { id: 3 };
+    n
+}
+fn g(n: i32) -> i32 { let a = D { id: n }; let b = D { id: 2 }; return a.id + 100; }
+fn h(n: i32) -> D { let a = D { id: n }; let b = D { id: 4 }; return a; }
+fn main() {
+    println!("{}", f(D { id: 50 }, 5));
+    println!("{}", f(D { id: 60 }, 0));
+    println!("{}", g(7));
+    let d = h(9);
+    println!("{}", 77);
+}
+rustc: 2 1 50 15 3 1 60 0 2 7 107 4 77 9 -/
+#guard run (structD ++ [
+  fn "f" [("p", tD), ("n", .int .i32)] (.int .i32)
+    [.l false "a" none (D (n 1)),
+     .ns (.ifOnly (bin .gt (x "n") (n 0))
+       (blk [.l false "b" none (D (n 2)), .s (.ret (bin .add (x "n") (n 10)))] none)),
+     .l false "c" none (D (n 3))] (some (x "n")),
+  fn "g" [("n", .int .i32)] (.int .i32)
+    [.l false "a" none (D (x "n")), .l false "b" none (D (n 2)),
+     .s (.ret (bin .add (fx "a" "id") (n 100)))],
+  fn "h" [("n", .int .i32)] tD
+    [.l false "a" none (D (x "n")), .l false "b" none (D (n 4)), .s (.ret (x "a"))],
+  main [.s (pr (call "f" [D (n 50), n 5])), .s (pr (call "f" [D (n 60), n 0])),
+    .s (pr (call "g" [n 7])), .l false "d" none (call "h" [n 9]), .s (pr (n 77))]])
+  = done [2, 1, 50, 15, 3, 1, 60, 0, 2, 7, 107, 4, 77, 9]
+
+/- e05: `return` from an arm inside a loop.
+enum E { A, B(D) }
+fn g(e: E) -> i32 {
+    let x = D { id: 7 };
+    loop {
+        let y = D { id: 8 };
+        match e {
+            E::A => { return x.id; }
+            E::B(d) => { let z = D { id: 9 }; return d.id; }
+        }
+    }
+}
+fn main() { println!("{}", g(E::A)); println!("{}", g(E::B(D { id: 5 }))); }
+rustc: 8 7 7 9 5 8 7 5 -/
+#guard run (structD ++ [.enum "E" [("A", []), ("B", [tD])],
+  fn "g" [("e", .named "E")] (.int .i32) [.l false "x" none (D (n 7))]
+    (some (.loop (blk [.l false "y" none (D (n 8))] (some (mtch (x "e")
+      [(pv "E" "A" [], bl [.s (.ret (fx "x" "id"))]),
+       (pv "E" "B" [some "d"], bl [.l false "z" none (D (n 9)), .s (.ret (fx "d" "id"))])]))))),
+  main [.s (pr (call "g" [vr "E" "A" []])), .s (pr (call "g" [vr "E" "B" [D (n 5)]]))]])
+  = done [8, 7, 7, 9, 5, 8, 7, 5]
+
+/- e10: `if`/`else` with one side returning.
+fn pick(c: bool) -> i32 { let d = D { id: 1 }; let x = if c { 5 } else { return 7; }; x + 1 }
+fn pick2(c: bool) -> i32 { let x: i32 = if c { return 3; } else { 8 }; x }
+fn main() { println!("{}", pick(true)); println!("{}", pick(false));
+            println!("{}", pick2(true)); println!("{}", pick2(false)); }
+rustc: 1 6 1 7 3 8 -/
+#guard run (structD ++ [
+  fn "pick" [("c", .bool)] (.int .i32)
+    [.l false "d" none (D (n 1)),
+     .l false "x" none (.ite (x "c") (blk [] (some (n 5))) (blk [.s (.ret (n 7))] none))]
+    (some (bin .add (x "x") (n 1))),
+  fn "pick2" [("c", .bool)] (.int .i32)
+    [.l false "x" (some (.int .i32)) (.ite (x "c") (blk [.s (.ret (n 3))] none) (blk [] (some (n 8))))]
+    (some (x "x")),
+  main [.s (pr (call "pick" [.bool true])), .s (pr (call "pick" [.bool false])),
+    .s (pr (call "pick2" [.bool true])), .s (pr (call "pick2" [.bool false]))]])
+  = done [1, 6, 1, 7, 3, 8]
+
+/- e12: `while` and compound assignment; `y += e` runs `e` before it reads `y`.
+fn main() {
+    let mut i = 0;
+    let mut s: u64 = 1;
+    while i < 10 { i += 1; s *= 3; }
+    println!("{}", s);
+    let mut x = 100;
+    x -= 7; println!("{}", x);
+    x /= 4; println!("{}", x);
+    x %= 7; println!("{}", x);
+    let mut y = 5;
+    y += { y = 10; 1 };
+    println!("{}", y);
+    let mut z: u8 = 250;
+    z += 10;
+    println!("{}", z);
+}
+rustc: 59049 93 23 2 11, then the overflow panic (exit 134) -/
+#guard run [main
+  [.l true "i" none (n 0), .l true "s" (some (.int .u64)) (n 1),
+   .ns (.whileE (bin .lt (x "i") (n 10)) (blk [.s (opA .add "i" (n 1)), .s (opA .mul "s" (n 3))] none)),
+   .s (pr (x "s")),
+   .l true "x" none (n 100),
+   .s (opA .sub "x" (n 7)), .s (pr (x "x")),
+   .s (opA .div "x" (n 4)), .s (pr (x "x")),
+   .s (opA .rem "x" (n 7)), .s (pr (x "x")),
+   .l true "y" none (n 5),
+   .s (opA .add "y" (bl [.s (asg "y" (n 10))] (some (n 1)))),
+   .s (pr (x "y")),
+   .l true "z" (some (.int .u8)) (n 250),
+   .s (opA .add "z" (n 10)),
+   .s (pr (x "z"))]] = panicked [59049, 93, 23, 2, 11]
+
+/- e15: more loops: `loop` as a value that never comes, `break`, nested `for`, `for` over
+`u8` and `i64`, `for mut`, `for _`, an empty range.
+fn f() -> i32 { loop { return 5; } }
+fn first_mult(k: u64) -> u64 { let mut i: u64 = 1; loop { if i % k == 0 { break; } i += 1; } i }
+fn main() {
+    println!("{}", f());
+    println!("{}", first_mult(7));
+    let mut total = 0;
+    for i in 0..5 { for j in 0..5 { if j > i { break; } total += j; } }
+    println!("{}", total);
+    let n: u8 = 3;
+    for k in 0..n { println!("{}", k); }
+    let a: i64 = -2;
+    for mut k in a..1 { k *= 10; println!("{}", k); }
+    for _ in 0..2 { println!("{}", 42); }
+    for k in 5..3 { println!("{}", k); }
+}
+rustc: 5 7 20 0 1 2 -20 -10 0 42 42 -/
+#guard run [
+  fn "f" [] (.int .i32) [] (some (.loop (blk [.s (.ret (n 5))] none))),
+  fn "first_mult" [("k", .int .u64)] (.int .u64)
+    [.l true "i" (some (.int .u64)) (n 1),
+     .ns (.loop (blk [.ns (.ifOnly (bin .eq (bin .rem (x "i") (x "k")) (n 0)) (blk [.s .brk] none)),
+       .s (opA .add "i" (n 1))] none))] (some (x "i")),
+  main [.s (pr (call "f" [])), .s (pr (call "first_mult" [n 7])),
+    .l true "total" none (n 0),
+    .ns (forIn (some "i") (n 0) (n 5) (blk [] (some (forIn (some "j") (n 0) (n 5)
+      (blk [.ns (.ifOnly (bin .gt (x "j") (x "i")) (blk [.s .brk] none)),
+        .s (opA .add "total" (x "j"))] none))))),
+    .s (pr (x "total")),
+    .l false "n" (some (.int .u8)) (n 3),
+    .ns (forIn (some "k") (n 0) (x "n") (blk [.s (pr (x "k"))] none)),
+    .l false "a" (some (.int .i64)) (ng 2),
+    .ns (forIn (some "k") (x "a") (n 1) (blk [.s (opA .mul "k" (n 10)), .s (pr (x "k"))] none) true),
+    .ns (forIn none (n 0) (n 2) (blk [.s (pr (n 42))] none))]
+    (some (forIn (some "k") (n 5) (n 3) (blk [.s (pr (x "k"))] none)))]
+  = done [5, 7, 20, 0, 1, 2, -20, -10, 0, 42, 42]
+
+/- e16: code after `return`; a block that ends in a statement that never finishes.
+fn f() -> i32 { return 1; }
+fn g(c: bool) -> i32 { let d = D { id: 3 }; if c { return 2; } return 4; println!("{}", 5); }
+fn h() -> i32 { let x: i32 = return 6; }
+fn main() { println!("{}", f()); println!("{}", g(true)); println!("{}", g(false));
+            println!("{}", h()); }
+rustc: 1 3 2 3 4 6 -/
+#guard run (structD ++ [
+  fn "f" [] (.int .i32) [.s (.ret (n 1))],
+  fn "g" [("c", .bool)] (.int .i32)
+    [.l false "d" none (D (n 3)), .ns (.ifOnly (x "c") (blk [.s (.ret (n 2))] none)),
+     .s (.ret (n 4)), .s (pr (n 5))],
+  fn "h" [] (.int .i32) [.l false "x" (some (.int .i32)) (.ret (n 6))],
+  main [.s (pr (call "f" [])), .s (pr (call "g" [.bool true])), .s (pr (call "g" [.bool false])),
+    .s (pr (call "h" []))]]) = done [1, 3, 2, 3, 4, 6]
+
+/- e17: moving out of a box with `*b` and `**bb`; a `Copy` content is copied.
+fn main() {
+    let b = Box::new(D { id: 1 }); let d = *b; println!("{}", 10);
+    let bb = Box::new(Box::new(D { id: 2 })); let e = **bb; println!("{}", 20);
+    let c = Box::new(D { id: 3 }); let inner = *c;
+    let k = Box::new(5); let v = *k + 1; println!("{}", v);
+}
+rustc: 10 20 6 3 2 1 -/
+#guard run (structD ++ [main
+  [.l false "b" none (.boxNew (D (n 1))), .l false "d" none (dx "b"), .s (pr (n 10)),
+   .l false "bb" none (.boxNew (.boxNew (D (n 2)))),
+   .l false "e" none (.place (.deref (.deref (.var "bb")))), .s (pr (n 20)),
+   .l false "c" none (.boxNew (D (n 3))), .l false "inner" none (dx "c"),
+   .l false "k" none (.boxNew (n 5)), .l false "v" none (bin .add (dx "k") (n 1)),
+   .s (pr (x "v"))]]) = done [10, 20, 6, 3, 2, 1]
+
+end Elab.Tests
+
 end RustSpec
