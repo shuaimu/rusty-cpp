@@ -57,3 +57,11 @@ fuel at the top of `Basic.lean`, comments on the hard rules, and three renames i
 
 Left for later, because they change definitions: named fields for `ElabProg`, splitting
 `globals`, a helper for `buildStruct` (R4, R6, R12 in `spec-review.md`).
+
+# Milestone 2
+
+## Considered, no change: moves in dead code (p3-1, 2026-12-17)
+
+`return; let y = x; let z = x;` is accepted by rustc, which drops unreachable code before
+borrow checking, and rejected by us. This only rejects more, and only for code that never
+runs. Decision: keep the rule, and list it in `milestone-2.md`.
