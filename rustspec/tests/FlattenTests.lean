@@ -10,9 +10,10 @@ Any mismatch makes the `#eval` fail, so the command exits with a non-zero status
 * Part 2: blind random programs over a few slots. Most of them get stuck in Drops.
 * Part 3: typed random programs. The generator tracks what each slot holds, cleans up
   before every exit and at the end of every branch, so almost none get stuck.
-* Part 4: one random mutation of a typed program each: a drop deleted, an exit put into an
-  operand, a slot renumbered, and so on. The runs that are not stuck are the
-  ill-formed programs that the statement also covers.
+* Part 4: two random mutations of a typed program each: a drop deleted, an exit put into
+  an operand, a slot renumbered, and so on. The runs that are not stuck are the
+  ill-formed programs that the statement also covers. (Part 3 has some too: `if` and
+  `match` with arms of different types, and a variable filled again with another type.)
 
 Each random part reports how many runs got stuck, how the others ended, and how many
 programs did something interesting at fuel 12 (found by running a copy of the program
@@ -559,16 +560,20 @@ def cleanAll (xs : List Nat) : Gen (List Expr) := do
   for x in xs do out := out ++ (← cleanOne x)
   return out
 
-/-- Statements that bring slot `x` from state `a` to state `b`. -/
+/-- Statements that bring slot `x` from state `a` to state `b`. The two may have different
+types (a slot may be filled again with a value of another type). -/
 def trans (x : Nat) (a b : Sl) : Gen (List Expr) := do
+  if a == b then return []
+  let toMoved : List Expr := match a with
+    | .live t => if t.drops then [.drop ⟨x, []⟩] else []
+    | .maybe _ => [.ifFlag x (.drop ⟨x, []⟩)]
+    | _ => []
   match a, b with
-  | .live t, .moved _ => return if t.drops then [.drop ⟨x, []⟩] else []
-  | .maybe _, .moved _ => return [.ifFlag x (.drop ⟨x, []⟩)]
-  | .live _, .maybe _ => return [.setFlag x true]
-  | .moved _, .maybe _ => return [.setFlag x false]
-  | .moved t, .live _ => return [.store ⟨x, []⟩ (← freshVal 1 t)]
-  | .maybe t, .live _ => return [.ifFlag x (.drop ⟨x, []⟩), .store ⟨x, []⟩ (← freshVal 1 t)]
-  | _, _ => return []
+  | .live t, .maybe t' => return if t == t' then [.setFlag x true] else toMoved ++ [.setFlag x false]
+  | _, .maybe _ => return toMoved ++ [.setFlag x false]
+  | _, .moved _ => return toMoved
+  | _, .live t => return toMoved ++ [.store ⟨x, []⟩ (← freshVal 1 t)]
+  | _, .absent => return []
 
 /-- Bring every slot that is not absent in `target` to its state there. -/
 def fixTo (target : Array Sl) : Gen (List Expr) := do
@@ -745,7 +750,8 @@ partial def genArm (d : Nat) (t : T) (p : Place) (canMove : Bool) (v : Nat) :
   modify fun s => { s with scopes := s.scopes.drop bs.length }
   return (some (v, mv, bs), withAfter b c, dv)
 
-partial def genMatch (d : Nat) (t : T) : Gen (Option (Expr × Bool)) := do
+/-- With `mixed`, every arm gives a value of its own type (then the match must be discarded). -/
+partial def genMatch (d : Nat) (t : T) (mixed := false) : Gen (Option (Expr × Bool)) := do
   let s ← get
   let cands : List (Place × Bool) := (List.range NS).filterMap fun x => match s.sl[x]! with
     | .live .e0 => some (⟨x, []⟩, !s.frozen.contains x)
@@ -756,8 +762,9 @@ partial def genMatch (d : Nat) (t : T) : Gen (Option (Expr × Bool)) := do
   let perm ← shuffle [0, 1, 2, 3]
   let n ← rand 5
   let wild := n < 4 || (← chance 30)
-  let gens := (perm.take n).map (genArm d t p canMove) ++
-    (if wild then [do let (e, x) ← genE (d - 1) t; return (none, e, x)] else [])
+  let ty : Gen T := if mixed then pick allTypes else pure t
+  let gens := (perm.take n).map (fun v => do genArm d (← ty) p canMove v) ++
+    (if wild then [do let (e, x) ← genE (d - 1) (← ty); return (none, e, x)] else [])
   let (res, dv) ← branches gens
   let as := res.foldr (fun (info, body) acc => match info with
     | some (v, mv, bs) => .cons v mv bs body acc
@@ -833,7 +840,9 @@ partial def genStore (d : Nat) : Gen (Expr × Bool) := do
     | _ => []
   if !wholes.isEmpty && (fields.isEmpty || (← chance 50)) then
     let x ← pick wholes
-    let t := ((← getSl x).ty?).getD .i32
+    let t0 := ((← getSl x).ty?).getD .i32
+    -- ill-typed in Rust: a moved variable filled again with a value of another type
+    let t ← if (← getSl x) == .moved t0 && (← chance 25) then pick allTypes else pure t0
     let (e, dv) ← genE (d - 1) t
     if dv then return (.store ⟨x, []⟩ e, true)
     let c ← cleanOne x
@@ -862,8 +871,21 @@ partial def genStmt (d : Nat) : Gen (Expr × Bool) := do
     setSl x (.moved t)
     return (.drop ⟨x, []⟩, false)
   | 5 =>
-    let (e, dv) ← genE (d - 1) (← pick allTypes)
-    return (.discard e, dv)
+    match ← rand 4 with
+    | 0 =>
+      -- ill-typed in Rust, fine in Drops: an `if` whose branches have different types
+      let (c, dvc) ← genE (d - 1) .bool
+      if dvc then return (.discard c, true)
+      let (bs, dv) ← branches [do let (e, x) ← genE (d - 1) (← pick allTypes); return ((), e, x),
+                               do let (e, x) ← genE (d - 1) (← pick allTypes); return ((), e, x)]
+      return (.discard (.ite c bs[0]!.2 bs[1]!.2), dv)
+    | 1 =>
+      match ← genMatch d .unit true with
+      | some (m, dv) => return (.discard m, dv)
+      | none => return (.unit, false)
+    | _ =>
+      let (e, dv) ← genE (d - 1) (← pick allTypes)
+      return (.discard e, dv)
   | 6 => return (.setFlag (20 + (← rand 2)) ((← rand 2) == 0), false)
   | 7 =>
     let sl0 := (← get).sl
@@ -1095,7 +1117,25 @@ def mutate (P : Program) (seed : Nat) : Program := Id.run do
       break
   return res
 
+/-- Two mutations, each of them in `main` with probability 70%, where it is surely run. -/
+def mutate2 (P : Program) (seed : Nat) : Program := Id.run do
+  let mut P := P
+  let mut g : TGen.GS := default
+  g := { g with rng := seed }
+  for j in [0:2] do
+    let (r, g') := (TGen.rand 100).run g
+    g := g'
+    if r < 70 then
+      let Q := mutate ({ P with fns := [P.fns[0]!] } : Program) (seed * 31 + j)
+      P := { P with fns := P.fns.set 0 Q.fns[0]! }
+    else P := mutate P (seed * 31 + j)
+  return P
+
 end Mutate
+
+/-- Is `P` not stuck at some fuel where it behaves differently from `P0`? -/
+def differs (P0 P : Program) : Bool :=
+  fuels.any fun n => (Drops.run n P != .stuck) && (Drops.run n P != Drops.run n P0)
 
 def main : IO Unit := do
   let mut bad := 0
@@ -1132,10 +1172,14 @@ def main : IO Unit := do
   IO.println (st3.show "typed random")
   -- Part 4
   let mut st4 : Stats := {}
+  let mut changed := 0
   for i in [0:2000] do
-    let P := Mutate.mutate typed[i % typed.size]! (i * 104729 + 3)
+    let P0 := typed[i % typed.size]!
+    let P := Mutate.mutate2 P0 (i * 104729 + 3)
     st4 ← st4.add P fun msg => IO.println s!"MISMATCH mutated program {i}: {msg}"
+    if differs P0 P then changed := changed + 1
   IO.println (st4.show "mutated typed")
+  IO.println s!"  {changed} mutated programs are not stuck at some fuel where they behave differently from the original"
   bad := bad + st2.bad + st3.bad + st4.bad
   IO.println s!"mismatches: {bad}"
   if bad > 0 then throw (IO.userError s!"{bad} mismatches")

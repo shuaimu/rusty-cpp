@@ -13,8 +13,8 @@ value of `x` is copied into a temporary before the block runs.
 temporary from `k` on. The temporaries form a stack: the `i`-th operand of an
 operator goes to `k + i`, and its own subexpressions use the temporaries above
 it. Every arm of an `if` or a `match` stores its result in the same `dst`.
-`dst` is written last, by the last statement (except in `after e c`, where `c`
-runs after `e` has filled `dst`).
+Once `dst` is written, only `.dead` statements follow, and in `after e c` the
+statements of `c`, which `Drops` does not allow to exit.
 
 Loops, `match` and the exits `break`, `continue`, `return` stay structured.
 `break` and `continue` never write `dst`; `return e` puts the value of `e` in a
@@ -37,15 +37,18 @@ no dropping. The pass keeps this invariant:
   three places: the first operand of a binary operator, the earlier arguments of
   a call or constructor, and `dst` in `after e c`. In all three, `Drops` calls
   the later code under `M.noExit`, so an exit there is `stuck` in `Drops`. All
-  other temporaries that wait hold a `bool` (the condition of an `if`) or `()`
-  (a statement, a loop body, `c` in `after e c`), or have been moved out.
+  other temporaries that wait hold `()` (a statement, a loop body, `c` in
+  `after e c`), or have been moved out (the condition of an `if`, the
+  initializer of a `let`).
 * A variable of the function itself holds in `Flat` what it holds in `Drops`,
   except when an exit skipped its `.dead`: then it is `absent` in `Drops` and
   clean in `Flat`. The only operation of `Drops` that succeeds on an `absent`
   variable is `declare`, and `Flat.declare` accepts a clean one.
 
-So at the end of a function, also after `return`, every slot is clean, and
-`Flat.allClean` succeeds exactly where `Drops.endParams` does.
+In `Drops`, a variable that a function declares is `absent` again when the
+function returns, because `let` and arms end their variables also when they are
+left early. So at the end of a function, also after `return`, every slot is
+clean in `Flat`, and `Flat.allClean` succeeds wherever `Drops.endParams` does.
 
 Performance is not a goal: the translation is meant to be easy to prove.
 -/
