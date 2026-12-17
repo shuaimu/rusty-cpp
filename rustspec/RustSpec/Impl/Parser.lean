@@ -2,27 +2,51 @@ import RustSpec.Spec.Surface
 /-!
 # Parser: Rust source text to Surface trees
 
-`RustSpec.parseProgram` reads a program of the milestone 1 subset. It follows
+`RustSpec.parseProgram` reads a program of the milestone 2 subset. It follows
 rustc's grammar wherever the subset has the same syntax, and it gives an error,
 never a different tree, for everything else. The places where this matters:
 
-* Precedence, loosest first: `=` (right associative), `||`, `&&`, comparisons
-  (which do not chain: `a < b < c` is an error), `+ -`, `* / %`, unary `- ! *`,
-  field access. So `-x.f` is `-(x.f)` and `*b.x` is `*(b.x)`.
+* Precedence, loosest first: `return e` (its operand is a whole expression),
+  `=` and `+= -= *= /= %=` (right associative, the right side is a whole
+  expression), `||`, `&&`, comparisons (which do not chain: `a < b < c` is an
+  error), `+ -`, `* / %`, unary `- ! *`, field access. So `-x.f` is `-(x.f)` and
+  `*b.x` is `*(b.x)`; `a = b += c` is `a = (b += c)`.
 * `-` directly before an integer literal token gives a negative literal
   (`SExpr.int true ..`); `-(5)` and `-x` are `.un .neg`.
-* A statement that starts with `{ .. }` or `if` ends with it, as in rustc: in
-  `{1} - 1` the `- 1` is the next statement. Such a statement followed by `;`
-  is `stmt true`, otherwise `stmt false`, and at the end of a block it is the
-  block's tail.
-* No struct literal directly inside an `if` condition (parentheses, call
-  arguments and blocks lift this, as in rustc).
+* A statement that starts with a block-like expression (`{ .. }`, `if`, `match`,
+  `loop`, `while`, `for`) ends with it, as in rustc: in `{1} - 1` the `- 1` is the
+  next statement. Such a statement followed by `;` is `stmt true`, otherwise
+  `stmt false`, and at the end of a block it is the block's tail. The body of a
+  `match` arm follows the same rule: in `P => {1} - 1 => ..` the `- 1` is the
+  pattern of the next arm. A `,` after an arm is optional only after such a body.
+* No struct literal directly inside the condition of `if` and `while`, the
+  scrutinee of `match`, `if let` and `while let`, or the bounds of `for`
+  (parentheses, call arguments, blocks and the operand of `return` lift this, as
+  in rustc). `E::V(..)` is allowed there.
+* `return` takes an operand if the next token can begin an expression (rustc's
+  `can_begin_expr`), so `return - 1` returns `-1`; before `;`, `}`, `,` or `)`
+  it has none. `break` and `continue` take none: `break` followed by something
+  that could be its value is an error (`break` with a value is not supported),
+  except a `{` where a struct literal is not allowed, as in rustc.
+* `if let P = s {t} else {e}` is `match s { P => {t}, _ => {e} }`, and without
+  `else` the `_` arm is `{}`; `else if ..` is an `else` block holding the `if`.
+  `while let P = s {b}` is `loop { match s { P => {b}, _ => break } }`, and a
+  `break` or `continue` in `s` that is not inside a loop of its own is an error,
+  as in rustc (E0590). The scrutinee binds tighter than `&&` (rustc), and `&&` or
+  `||` after it (a `let` chain) is an error.
+* `for x in a..b`: both bounds bind tighter than `..`, that is, they are
+  `||`-level expressions. A `{` right after `..` would start the body in rustc
+  (`a..` without an end), so it is an error here.
 * `println!("{}", e)` with an optional trailing comma, and no other macro.
   `println!("{}", x = 1)` would be a named argument in Rust, so it is an error.
 * Doc comments (`///`, `//!`, `/** */`, `/*! */`) are rejected: rustc treats
   them as attributes and rejects some of them.
 * Tokens are cut as rustc's lexer does: `x<-1` is an error there (`<-` is a
   token), so it is here too.
+* `E::B()`, as a declaration, expression or pattern, is an error: the tree cannot
+  tell it from `E::B`.
+* `impl Drop for E` where the program declares an enum `E` is an error (out of the
+  subset; the parser sees it, so it says so).
 
 `partial` is allowed in this file (see docs/worker-guide.md).
 -/
@@ -128,7 +152,10 @@ partial def lexAux (cs : List Char) (line col : Nat) (acc : Array Token) :
     | '"' :: rest' => push (.str (String.ofList body)) (body.length + 2) rest'
     | '\\' :: _ => err "escapes in string literals are not supported"
     | _ => err "string literals must end on the line where they start"
-  | '\'' :: _ => err "character literals and lifetimes are not supported"
+  | '\'' :: c :: d :: _ =>
+    if isIdStart c && d != '\'' then err "labels and lifetimes are not supported"
+    else err "character literals are not supported"
+  | '\'' :: _ => err "character literals are not supported"
   | c :: rest =>
     if c == ' ' || c == '\t' || c == '\r' || c == '\x0B' || c == '\x0C' then
       lexAux rest line (col + 1) acc
@@ -160,6 +187,31 @@ partial def lexAux (cs : List Char) (line col : Nat) (acc : Array Token) :
       else err s!"unexpected character {repr c}"
 
 def lex (src : String) : Except String (Array Token) := lexAux src.toList 1 1 #[]
+
+/-! ## What a token can start -/
+
+/-- Keywords that can begin an expression in rustc (`ident_can_begin_expr`:
+the path keywords and a fixed list). `gen`, `union` and `macro_rules` are plain
+identifiers in edition 2021. -/
+def exprKeywords : List String :=
+  ["async", "do", "box", "break", "const", "continue", "false", "for", "gen", "if", "let",
+   "loop", "match", "move", "return", "true", "try", "un" ++ "safe", "while", "yield",
+   "static", "self", "Self", "super", "crate", "union", "macro_rules"]
+
+/-- rustc's `Token::can_begin_expr`. After `return` such a token starts its
+operand; after `break` it would start a value. -/
+def canBeginExpr : Tok → Bool
+  | .ident _ | .int .. | .str _ => true
+  | .kw k => exprKeywords.contains k
+  | .sym s => ["(", "[", "{", "!", "-", "*", "|", "||", "&", "&&", "..", "...", "..=", "<", "<<",
+               "::", "#"].contains s
+  | .eof => false
+
+/-- The first token of a block-like expression: as a statement or as the body of a
+`match` arm, such an expression ends where it ends. -/
+def blockLikeStart : Tok → Bool
+  | .sym "{" | .kw "if" | .kw "match" | .kw "loop" | .kw "while" | .kw "for" => true
+  | _ => false
 
 /-! ## Parser state -/
 
@@ -228,19 +280,25 @@ def cmpOp? : Tok → Option BinOp
   | .sym ">" => some .gt | .sym ">=" => some .ge
   | _ => none
 
+/-- Compound assignment. -/
+def opAssign? : Tok → Option BinOp
+  | .sym "+=" => some .add | .sym "-=" => some .sub | .sym "*=" => some .mul
+  | .sym "/=" => some .div | .sym "%=" => some .rem
+  | _ => none
+
 /-- Operators of Rust that the subset does not have, with what to say. -/
 def unsupportedOp? : Tok → Option String
-  | .sym "+=" | .sym "-=" | .sym "*=" | .sym "/=" | .sym "%=" | .sym "^=" | .sym "&="
-  | .sym "|=" | .sym "<<=" | .sym ">>=" => some "compound assignment is not supported"
+  | .sym "^=" | .sym "&=" | .sym "|=" | .sym "<<=" | .sym ">>=" =>
+    some "this compound assignment is not supported (only `+= -= *= /= %=`)"
   | .sym "<<" | .sym ">>" => some "shift operators are not supported"
   | .sym "&" | .sym "|" | .sym "^" => some "bitwise operators are not supported"
-  | .sym ".." | .sym "..=" | .sym "..." => some "ranges are not supported"
+  | .sym ".." | .sym "..=" | .sym "..." => some "ranges are only supported as `for x in a..b`"
   | .kw "as" => some "casts are not supported"
   | .sym "<-" => some "`<-` is not an operator; write `< -`"
   | _ => none
 
 def kwMessage (k : String) : String :=
-  if k == "let" then "`let` is only allowed as a statement"
+  if k == "let" then "`let` is only allowed as a statement, or right after `if` or `while`"
   else if ["fn", "struct", "impl", "enum", "trait", "mod", "use", "const", "static", "type",
            "pub", "ex" ++ "tern"].contains k then
     s!"items inside function bodies are not supported (`{k}`)"
@@ -287,7 +345,129 @@ partial def parseType : P STy := do
   | .sym "&" | .sym "&&" => fail "references are not supported"
   | t => fail s!"expected a type, found {describe t}"
 
+/-! ## Patterns -/
+
+/-- A variable that a pattern binds: `x`, `mut x`, or `_`. -/
+def parseBind (what : String) : P SBind := do
+  match ← peekTok with
+  | .sym "_" => advance; return ⟨false, none⟩
+  | .kw "mut" =>
+    advance
+    if ← isSym "_" then fail "`mut` must be followed by a name"
+    return ⟨true, some (← ident what)⟩
+  | .kw "ref" => fail "`ref` is not supported"
+  | _ => return ⟨false, some (← ident what)⟩
+
+def noPatSuffix (suf : Option IntTy) : P Unit := do
+  if suf.isSome then fail "a literal pattern cannot have a type suffix"
+
+/-- The fields of a variant pattern, after its `(`; consumes the `)`. -/
+partial def parseBinds (acc : Array SBind) : P (List SBind) := do
+  match ← peekTok with
+  | .int .. | .sym "-" | .kw "true" | .kw "false" | .sym "(" | .sym "&" | .sym "&&"
+  | .sym "[" | .kw "Self" =>
+    fail "nested patterns are not supported (a field is a variable or `_`)"
+  | .sym ".." => fail "`..` in patterns is not supported"
+  | _ => pure ()
+  let acc := acc.push (← parseBind "a variable name")
+  match ← peekTok with
+  | .sym "," =>
+    advance
+    if ← isSym ")" then advance; return acc.toList
+    parseBinds acc
+  | .sym ")" => advance; return acc.toList
+  | .sym "::" | .sym "(" | .sym "{" => fail "nested patterns are not supported (a field is a variable or `_`)"
+  | .sym "@" => fail "`@` in patterns is not supported"
+  | .sym "|" => fail "`|` in patterns is not supported"
+  | .sym ".." | .sym "..=" | .sym "..." => fail "range patterns are not supported"
+  | t => fail s!"expected `,` or `)`, found {describe t}"
+
+/-- `_`, `5`, `-5`, `E::V`, or `E::V(x, mut y, _)`. -/
+partial def parsePattern : P SPat := do
+  let p ← match ← peekTok with
+    | .sym "_" => advance; pure SPat.wild
+    | .int n suf => advance; noPatSuffix suf; pure (.int false n)
+    | .sym "-" =>
+      advance
+      match ← peekTok with
+      | .int n suf => advance; noPatSuffix suf; pure (.int true n)
+      | _ => fail "expected an integer literal after `-` in a pattern"
+    | .ident e =>
+      match ← peekTok2 with
+      | .sym "::" =>
+        advance; advance
+        let v ← match ← peekTok with
+          | .sym "<" => fail "generics are not supported"
+          | _ => ident "a variant name"
+        match ← peekTok with
+        | .sym "(" =>
+          advance
+          if ← isSym ")" then
+            fail s!"empty parentheses are not supported: write `{e}::{v}` for a variant without fields"
+          pure (.variant e v (← parseBinds #[]))
+        | .sym "{" => fail "struct variants are not supported"
+        | .sym "::" => fail "paths are not supported in patterns (only `E::V`)"
+        | _ => pure (.variant e v [])
+      | .sym "(" =>
+        fail s!"write the enum's name, as in `E::{e}(..)`: unqualified variants such as \
+          `Some(..)` are not supported"
+      | .sym "{" => fail "struct patterns are not supported"
+      | .sym "@" => fail "`@` in patterns is not supported"
+      | _ => fail "a variable is not supported as a pattern; use `_`, or a variant `E::V(x)`"
+    | .kw "true" | .kw "false" => fail "`bool` patterns are not supported"
+    | .kw "Self" => fail "`Self::V` is not supported; write the enum's name"
+    | .kw "mut" | .kw "ref" =>
+      fail "a variable is not supported as a pattern; use `_`, or a variant `E::V(x)`"
+    | .sym "|" => fail "`|` in patterns is not supported"
+    | .sym "(" => fail "tuple patterns are not supported"
+    | .sym "&" | .sym "&&" => fail "references are not supported"
+    | .sym "[" => fail "slice patterns are not supported"
+    | .sym ".." | .sym "..=" => fail "range patterns are not supported"
+    | t => fail s!"expected a pattern, found {describe t}"
+  match ← peekTok with
+  | .sym "|" => fail "`|` in patterns is not supported"
+  | .sym ".." | .sym "..=" | .sym "..." => fail "range patterns are not supported"
+  | .sym "@" => fail "`@` in patterns is not supported"
+  | _ => return p
+
+/-! ## `break` and `continue` in the scrutinee of `while let` -/
+
+mutual
+/-- Is there a `break` or `continue` that is not inside a loop of its own? -/
+def exitsE : SExpr → Bool
+  | .int _ _ _ | .bool _ | .unit | .place _ | .retUnit => false
+  | .brk | .cont => true
+  | .un _ e | .boxNew e | .assign _ e | .opAssign _ _ e | .print e | .ret e => exitsE e
+  | .bin _ a b => exitsE a || exitsE b
+  | .structLit _ fs => exitsFs fs
+  | .variant _ _ as | .call _ as => exitsAs as
+  | .ite c t e => exitsE c || exitsB t || exitsB e
+  | .ifOnly c t => exitsE c || exitsB t
+  | .block b => exitsB b
+  | .matchE s arms => exitsE s || exitsArms arms
+  | .loop _ => false
+  | .whileE c _ => exitsE c
+  | .forE _ a b _ => exitsE a || exitsE b
+def exitsFs : SFields → Bool
+  | .nil => false | .cons _ e rest => exitsE e || exitsFs rest
+def exitsAs : SArgs → Bool
+  | .nil => false | .cons e rest => exitsE e || exitsAs rest
+def exitsArms : SArms → Bool
+  | .nil => false | .cons _ e rest => exitsE e || exitsArms rest
+def exitsB : SBlock → Bool
+  | .nil => false
+  | .tail e => exitsE e
+  | .stmt _ e rest | .letS _ _ _ e rest => exitsE e || exitsB rest
+end
+
 /-! ## Expressions and blocks -/
+
+/-- After a block-like expression that ends a statement or a `match` arm. -/
+def afterBlockLike : P Unit := do
+  match ← peekTok with
+  | .sym "." => fail "field access or method calls on a block-like expression are not supported"
+  | .sym "?" => fail "the `?` operator is not supported"
+  | _ => pure ()
 
 mutual
 
@@ -301,9 +481,14 @@ partial def parseExpr (c : Ctx) : P SExpr := do
     let p ← toPlace start "the left side of `=`" lhs
     advance
     return .assign p (← parseExpr c)
-  | tok => match unsupportedOp? tok with
-    | some msg => failAt t msg
-    | none => return lhs
+  | tok => match opAssign? tok with
+    | some op =>
+      let p ← toPlace start "the left side of a compound assignment" lhs
+      advance
+      return .opAssign op p (← parseExpr c)
+    | none => match unsupportedOp? tok with
+      | some msg => failAt t msg
+      | none => return lhs
 
 partial def parseOr (c : Ctx) : P SExpr := do
   let mut lhs ← parseAnd c
@@ -404,11 +589,32 @@ partial def parsePrimary (c : Ctx) : P SExpr := do
     return e
   | .sym "{" => return .block (← parseBlock c)
   | .kw "if" => parseIf c
+  | .kw "match" => parseMatch c
+  | .kw "loop" =>
+    advance
+    return .loop (← parseBlock c)
+  | .kw "while" => parseWhile c
+  | .kw "for" => parseFor c
+  | .kw "break" =>
+    advance
+    let n ← peekTok
+    if canBeginExpr n && !(n == .sym "{" && c.noStruct) then
+      fail "`break` with a value is not supported"
+    return .brk
+  | .kw "continue" => advance; return .cont
+  | .kw "return" =>
+    advance
+    -- rustc parses the operand without the restriction on struct literals
+    if canBeginExpr (← peekTok) then return .ret (← parseExpr { c with noStruct := false })
+    return .retUnit
   | .kw "self" =>
     if c.inDrop then
       advance
       return .place (.var "self")
     fail "`self` is only allowed inside `fn drop(&mut self)`"
+  | .kw "Self" =>
+    if (← peekTok2) == .sym "::" then fail "`Self::V` is not supported; write the enum's name"
+    fail (kwMessage "Self")
   | .ident "Box" =>
     -- `Box` alone is an ordinary name (a variable may be called `Box`); a path
     -- `Box::..` names the standard `Box` type, whatever variables exist
@@ -429,7 +635,7 @@ partial def parsePrimary (c : Ctx) : P SExpr := do
     | .sym "!" =>
       if x == "println" then parsePrint c
       else fail s!"macros are not supported (only `println!`): `{x}!`"
-    | .sym "::" => fail "paths are not supported (only `Box::new`)"
+    | .sym "::" => parseVariant c x
     | _ =>
       advance
       parseAfterName c x
@@ -439,6 +645,7 @@ partial def parsePrimary (c : Ctx) : P SExpr := do
   | .sym "[" => fail "arrays are not supported"
   | .sym "_" => fail "`_` is not supported"
   | .sym "#" => fail "attributes are not supported"
+  | .sym "::" => fail "paths are not supported (only `E::V` and `Box::new`)"
   | tok => fail s!"expected an expression, found {describe tok}"
 
 /-- What follows a name `x` (already consumed) in an expression: a call, a
@@ -453,6 +660,25 @@ partial def parseAfterName (c : Ctx) (x : String) : P SExpr := do
     advance
     return .structLit x (← parseFields c)
   | _ => return .place (.var x)
+
+/-- `E::V` or `E::V(a, b)`, at `E`. -/
+partial def parseVariant (c : Ctx) (e : String) : P SExpr := do
+  advance; advance  -- `E` `::`
+  let v ← match ← peekTok with
+    | .sym "<" => fail "generics are not supported"
+    | _ => ident "a variant name"
+  match ← peekTok with
+  | .sym "::" => fail "paths are not supported (only `E::V` and `Box::new`)"
+  | .sym "(" =>
+    advance
+    if ← isSym ")" then
+      fail s!"empty parentheses are not supported: write `{e}::{v}` for a variant without fields"
+    return .variant e v (← parseArgs c)
+  | .sym "{" =>
+    if c.noStruct then return .variant e v .nil
+    fail "struct variants are not supported"
+  | .sym "!" => fail "macros are not supported (only `println!`)"
+  | _ => return .variant e v .nil
 
 /-- Call arguments, after the `(`; consumes the `)`. -/
 partial def parseArgs (c : Ctx) : P SArgs := do
@@ -504,19 +730,106 @@ partial def parsePrint (c : Ctx) : P SExpr := do
   expectSym ")"
   return .print e
 
+/-- `else { .. }` or `else if ..`, if there is an `else`. -/
+partial def parseElse (c : Ctx) : P (Option SBlock) := do
+  unless ← isKw "else" do return none
+  advance
+  if ← isKw "if" then return some (.tail (← parseIf c))
+  if ← isSym "{" then return some (← parseBlock c)
+  fail "expected `{` or `if` after `else`"
+
+/-- `let P = s`, right after `if` or `while`. The scrutinee binds tighter than
+`&&`, as in rustc, and `&&` or `||` after it would make a `let` chain. -/
+partial def parseLetHead (c : Ctx) : P (SPat × SExpr) := do
+  advance  -- `let`
+  let p ← parsePattern
+  if ← isSym ":" then fail "type annotations in patterns are not supported"
+  expectSym "="
+  let s ← parseCmp { c with noStruct := true }
+  match ← peekTok with
+  | .sym "&&" | .sym "||" => fail "`let` chains are not supported"
+  | _ => return (p, s)
+
 partial def parseIf (c : Ctx) : P SExpr := do
   advance  -- `if`
-  if ← isKw "let" then fail "`if let` is not supported"
+  if ← isKw "let" then
+    -- `if let P = s {t} else {e}` is `match s { P => {t}, _ => {e} }`
+    let (p, s) ← parseLetHead c
+    let thn ← parseBlock c
+    let els ← parseElse c
+    return .matchE s (.cons p (.block thn) (.cons .wild (.block (els.getD .nil)) .nil))
   let cond ← parseExpr { c with noStruct := true }
   let thn ← parseBlock c
-  if ← isKw "else" then
-    advance
-    if ← isKw "if" then
-      return .ite cond thn (.tail (← parseIf c))
-    if ← isSym "{" then
-      return .ite cond thn (← parseBlock c)
-    fail "expected `{` or `if` after `else`"
-  return .ifOnly cond thn
+  match ← parseElse c with
+  | some e => return .ite cond thn e
+  | none => return .ifOnly cond thn
+
+partial def parseMatch (c : Ctx) : P SExpr := do
+  advance  -- `match`
+  let s ← parseExpr { c with noStruct := true }
+  expectSym "{"
+  return .matchE s (← parseArms { c with noStruct := false })
+
+/-- The arms of a `match`, after the `{`; consumes the `}`. -/
+partial def parseArms (c : Ctx) : P SArms := do
+  match ← peekTok with
+  | .sym "}" => advance; return .nil
+  | .sym "#" => fail "attributes are not supported"
+  | _ => pure ()
+  let p ← parsePattern
+  if ← isKw "if" then fail "match guards are not supported"
+  expectSym "=>"
+  if blockLikeStart (← peekTok) then
+    -- as a statement: the body ends with the block-like expression
+    let e ← parsePrimary c
+    afterBlockLike
+    if ← isSym "," then advance
+    return .cons p e (← parseArms c)
+  let e ← parseExpr c
+  match ← peekTok with
+  | .sym "," => advance; return .cons p e (← parseArms c)
+  | .sym "}" => return .cons p e (← parseArms c)
+  | t => fail s!"expected `,` or `}` after a match arm, found {describe t}"
+
+partial def parseWhile (c : Ctx) : P SExpr := do
+  advance  -- `while`
+  if ← isKw "let" then
+    -- `while let P = s {b}` is `loop { match s { P => {b}, _ => break } }`
+    let start ← cur
+    let (p, s) ← parseLetHead c
+    if exitsE s then
+      failAt start "`break` and `continue` are not allowed in the scrutinee of `while let` \
+        (rustc: E0590)"
+    let body ← parseBlock c
+    return .loop (.tail (.matchE s (.cons p (.block body) (.cons .wild .brk .nil))))
+  let cond ← parseExpr { c with noStruct := true }
+  return .whileE cond (← parseBlock c)
+
+/-- `for x in a..b { .. }`. -/
+partial def parseFor (c : Ctx) : P SExpr := do
+  advance  -- `for`
+  let x ← parseBind "a loop variable"
+  match ← peekTok with
+  | .kw "in" => advance
+  | .sym "::" | .sym "(" | .sym "{" | .sym "@" | .sym "|" | .sym "," =>
+    fail "only a variable or `_` is supported after `for`"
+  | t => fail s!"expected `in`, found {describe t}"
+  let nc := { c with noStruct := true }
+  if ← isSym ".." then fail "ranges without a start are not supported; write `a..b`"
+  let a ← parseOr nc
+  match ← peekTok with
+  | .sym ".." => advance
+  | .sym "..=" | .sym "..." => fail "`..=` is not supported; write `a..b`"
+  | _ => fail "only `for x in a..b` is supported"
+  let n ← peekTok
+  -- in rustc, `a.. {` is a range without an end, followed by the body
+  if n == .sym "{" || !canBeginExpr n then
+    fail "ranges without an end are not supported; write `a..b`"
+  let b ← parseOr nc
+  match ← peekTok with
+  | .sym ".." | .sym "..=" | .sym "..." => fail "ranges cannot be chained"
+  | _ => pure ()
+  return .forE x a b (← parseBlock c)
 
 partial def parseBlock (c : Ctx) : P SBlock := do
   expectSym "{"
@@ -526,22 +839,22 @@ partial def parseBlock (c : Ctx) : P SBlock := do
 
 /-- The statements of a block, up to (not including) its `}`. -/
 partial def parseStmts (c : Ctx) : P SBlock := do
-  match ← peekTok with
+  let t ← peekTok
+  match t with
   | .sym "}" => return .nil
   | .sym ";" => advance; parseStmts c  -- an empty statement does nothing
   | .kw "let" => parseLet c
-  | .sym "{" | .kw "if" =>
-    -- rustc: a statement that starts with a block-like expression ends there
-    let e ← parsePrimary c
-    match ← peekTok with
-    | .sym "." => fail "field access or method calls on a block or `if` are not supported"
-    | .sym "?" => fail "the `?` operator is not supported"
-    | .sym ";" =>
-      advance
-      return .stmt true e (← parseStmts c)
-    | .sym "}" => return .tail e
-    | _ => return .stmt false e (← parseStmts c)
   | _ =>
+    if blockLikeStart t then
+      -- rustc: a statement that starts with a block-like expression ends there
+      let e ← parsePrimary c
+      afterBlockLike
+      match ← peekTok with
+      | .sym ";" =>
+        advance
+        return .stmt true e (← parseStmts c)
+      | .sym "}" => return .tail e
+      | _ => return .stmt false e (← parseStmts c)
     let e ← parseExpr c
     match ← peekTok with
     | .sym ";" =>
@@ -554,9 +867,13 @@ partial def parseLet (c : Ctx) : P SBlock := do
   advance  -- `let`
   let m ← if ← isKw "mut" then do advance; pure true else pure false
   match ← peekTok with
-  | .sym "(" => fail "patterns are not supported"
+  | .sym "(" => fail "patterns are not supported in `let`"
   | _ => pure ()
   let x ← ident "a variable name"
+  match ← peekTok with
+  | .sym "::" | .sym "(" | .sym "{" | .sym "@" | .sym "|" =>
+    fail "patterns are not supported in `let`"
+  | _ => pure ()
   let ty ← if ← isSym ":" then do advance; some <$> parseType else pure none
   if ← isSym ";" then fail "`let` without a value is not supported"
   expectSym "="
@@ -583,6 +900,40 @@ partial def parseFieldDecls (acc : Array (String × STy)) : P (List (String × S
   expectSym "}"
   return (acc.push (f, t)).toList
 
+/-- The field types of a tuple variant, after the `(`; consumes the `)`. -/
+partial def parseTypeList (acc : Array STy) : P (List STy) := do
+  let acc := acc.push (← parseType)
+  match ← peekTok with
+  | .sym "," =>
+    advance
+    if ← isSym ")" then advance; return acc.toList
+    parseTypeList acc
+  | .sym ")" => advance; return acc.toList
+  | t => fail s!"expected `,` or `)`, found {describe t}"
+
+/-- The variants of an enum, after the `{`; consumes the `}`. -/
+partial def parseVariants (acc : Array (String × List STy)) : P (List (String × List STy)) := do
+  match ← peekTok with
+  | .sym "}" => advance; return acc.toList
+  | .sym "#" => fail "attributes are not supported"
+  | .kw "pub" => fail "`pub` is not supported"
+  | _ => pure ()
+  let v ← ident "a variant name"
+  let tys ← match ← peekTok with
+    | .sym "(" =>
+      advance
+      if ← isSym ")" then
+        fail s!"empty parentheses are not supported: write `{v}` for a variant without fields"
+      parseTypeList #[]
+    | .sym "{" => fail "struct variants are not supported"
+    | .sym "=" => fail "explicit discriminants are not supported"
+    | _ => pure []
+  let acc := acc.push (v, tys)
+  match ← peekTok with
+  | .sym "," => advance; parseVariants acc
+  | .sym "}" => advance; return acc.toList
+  | t => fail s!"expected `,` or `}` after a variant, found {describe t}"
+
 partial def parseParams (acc : Array SParam) : P (List SParam) := do
   if ← isSym ")" then
     advance
@@ -599,9 +950,16 @@ partial def parseParams (acc : Array SParam) : P (List SParam) := do
   expectSym ")"
   return acc.toList
 
-partial def parseItems (acc : Array SItem) : P (List SItem) := do
+/-- The items, and the name of each `impl Drop for` with its token: an enum
+declared anywhere in the program cannot have one. -/
+partial def parseItems (acc : Array SItem) (drops : Array (String × Token) := #[]) :
+    P (List SItem) := do
   match ← peekTok with
-  | .eof => return acc.toList
+  | .eof =>
+    for (n, t) in drops do
+      if acc.any (fun | .enum e _ => e == n | _ => false) then
+        failAt t s!"`impl Drop` for an enum is not supported (`{n}` is an enum)"
+    return acc.toList
   | .kw "struct" =>
     advance
     let name ← ident "a struct name"
@@ -612,13 +970,24 @@ partial def parseItems (acc : Array SItem) : P (List SItem) := do
     | _ => pure ()
     expectSym "{"
     let fields ← parseFieldDecls #[]
-    parseItems (acc.push (.struct name fields))
+    parseItems (acc.push (.struct name fields)) drops
+  | .kw "enum" =>
+    advance
+    let name ← ident "an enum name"
+    match ← peekTok with
+    | .sym "<" => fail "generics are not supported"
+    | .kw "where" => fail "`where` is not supported"
+    | _ => pure ()
+    expectSym "{"
+    let variants ← parseVariants #[]
+    parseItems (acc.push (.enum name variants)) drops
   | .kw "impl" =>
     advance
     if ← isSym "<" then fail "generics are not supported"
     unless (← peekTok) == .ident "Drop" do fail "only `impl Drop for S { .. }` is supported"
     advance
     expectKw "for"
+    let nameTok ← cur
     let name ← ident "a struct name"
     if ← isSym "<" then fail "generics are not supported"
     expectSym "{"
@@ -636,7 +1005,7 @@ partial def parseItems (acc : Array SItem) : P (List SItem) := do
     let body ← parseBlock { inDrop := true }
     unless ← isSym "}" do fail "an `impl Drop` contains only `fn drop`"
     advance
-    parseItems (acc.push (.dropImpl name body))
+    parseItems (acc.push (.dropImpl name body)) (drops.push (name, nameTok))
   | .kw "fn" =>
     advance
     let name ← ident "a function name"
@@ -646,9 +1015,10 @@ partial def parseItems (acc : Array SItem) : P (List SItem) := do
     let ret ← if ← isSym "->" then do advance; parseType else pure .unit
     if ← isKw "where" then fail "`where` is not supported"
     let body ← parseBlock {}
-    parseItems (acc.push (.fn name params ret body))
-  | .sym "#" => fail "attributes are not supported"
-  | t => fail s!"expected `fn`, `struct` or `impl Drop for`, found {describe t}"
+    parseItems (acc.push (.fn name params ret body)) drops
+  | .sym "#" => fail "attributes (such as `#[derive(..)]`) are not supported"
+  | .kw "use" => fail "`use` is not supported"
+  | t => fail s!"expected `fn`, `struct`, `enum` or `impl Drop for`, found {describe t}"
 
 end Parser
 
