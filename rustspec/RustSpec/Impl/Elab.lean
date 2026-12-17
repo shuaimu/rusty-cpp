@@ -1450,6 +1450,19 @@ rustc: 2 1 3 2 4 1 5 1 2 3 -/
    .s (opA .add "x" (bl [.ns (.ifOnly (bin .eq (x "n") (n 3)) (blk [.s .retUnit] none))] (some (n 1)))),
    .s (pr (x "x"))]]) = done [2, 1, 3, 2, 4, 1, 5, 1, 2, 3]
 
+/- e29: an `if` and a `match` that never finish, standing without `;` before dead code.
+fn f(c: bool) -> i32 { if c { return 1; } else { return 2; } println!("{}", 3); }
+fn g(k: u8) -> u8 { match k { 0 => return 5, _ => return 6 } println!("{}", 7); }
+fn main() { println!("{}", f(true)); println!("{}", f(false)); println!("{}", g(0)); println!("{}", g(9)); }
+rustc: 1 2 5 6 -/
+#guard run [
+  fn "f" [("c", .bool)] (.int .i32)
+    [.ns (.ite (x "c") (blk [.s (.ret (n 1))] none) (blk [.s (.ret (n 2))] none)), .s (pr (n 3))],
+  fn "g" [("k", .int .u8)] (.int .u8)
+    [.ns (mtch (x "k") [(.int false 0, .ret (n 5)), (.wild, .ret (n 6))]), .s (pr (n 7))],
+  main [.s (pr (call "f" [.bool true])), .s (pr (call "f" [.bool false])),
+    .s (pr (call "g" [n 0])), .s (pr (call "g" [n 9]))]] = done [1, 2, 5, 6]
+
 /-! ### Rejected, where rustc agrees or is more permissive
 
 Each of these is rejected by the rules; the comment gives what rustc does. -/
