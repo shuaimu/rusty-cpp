@@ -545,7 +545,9 @@ class Mut:
         arm = self.pick(ps)
         c = self.rng.randint(0, 2)
         if c == 0:
-            arm[0] = N('pint', False, self.pick([256, 300, 2**31, 2**32, 2**63, 2**64]))
+            # out of range for every integer type of the subset (the scrutinee's
+            # type is not known here); rustc wraps it under --cap-lints allow
+            arm[0] = N('pint', False, self.pick([2**64, 2**64 + 1, 2**65, 2**100]))
             return 'int_pattern_out_of_range'
         if c == 1:
             arm[0] = N('pint', True, self.rng.randint(1, 5))
