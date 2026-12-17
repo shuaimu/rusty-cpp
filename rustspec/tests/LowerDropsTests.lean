@@ -605,7 +605,10 @@ mutual
 /-- `return` with a value of the function's result type. -/
 partial def genRet (c : Ctx) : G Expr := do
   match c.ret with
-  | none => pure (.ret .unit)
+  | none =>
+    -- ill-typed: a value that needs dropping where `()` is expected
+    if (← get).ill > 0 && (← chance (← get).ill) then pure (.ret (sS (← freshId)))
+    else pure (.ret .unit)
   | some k => do
     let (e, _) ← genVal c k
     pure (.ret e)
