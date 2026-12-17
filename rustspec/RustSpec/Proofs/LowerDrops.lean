@@ -1375,7 +1375,55 @@ theorem eval_sim (hH : HR HC HD) (self : Bool) : ∀ (e : Core.Expr) (brk ret : 
         show XRel false ret (exitK HC false brk ret (.ret v) ρ1 tr1) _
         rw [exitK_app]
         exact DV.exit h1 (DV.noEx (dropVars_sim hH ret ρ1 fr1 tr1 h1.dv))
-      | true => sorry
+      | true =>
+        simp only [Core.eval, Drops.eval, lowerE, bind_app, exit_app, noExit_app, pure_app,
+          andThen_assoc, andThen_ok, ite_true, onEnv_app, expectUnit_unit]
+        refine Rel.andThen (eval_sim hH true e brk ret ρ fr tr h) ?_
+        rintro v _ ρ1 fr1 tr1 rfl h1
+        show XRel false ret (exitK HC true brk ret (.ret v) ρ1 tr1) _
+        rw [exitK_app]
+        have hdv := DV.noEx (dropVars_sim hH ret ρ1 fr1 tr1 h1.dv)
+        change DV ret ρ1 fr1 (seqAll (Core.endScope HC) (exitList brk ret (.ret v)) ρ1 tr1) _ at hdv
+        generalize seqAll (Core.endScope HC) (exitList brk ret (.ret v)) ρ1 tr1 = oS at hdv ⊢
+        generalize (Drops.eval HD (dropVars ret) fr1 tr1).noEx = oV at hdv ⊢
+        match oS, hdv with
+        | .ok ((), ρ2) tr2, ⟨fr2, h2, hfl, hnd, hin, hout⟩ =>
+          subst h2
+          simp only [andThen_ok, expectUnit_unit, exitPost, ite_true, bind_app]
+          cases hd : HC.drop v tr2 with
+          | ok u tr3 =>
+            have hd' := hH.drop v tr2 (by simp [hd])
+            simp only [lift_app, hd, hd', andThen_ok, Core.takeSlot, bind_app, get_app]
+            by_cases h0 : 0 ∈ ret
+            · simp only [(hin 0 h0).2.1]; trivial
+            · have e0 : fr2.env 0 = ρ2 0 := by rw [(hout 0 h0).2, (hout 0 h0).1, h1.env]
+              cases hρ0 : ρ2 0 with
+              | live w =>
+                simp only [e0, hρ0, put_app, andThen_ok, pure_app, mapS_ok]
+                refine ⟨_, rfl, hnd, fun y hy => ?_, fun y hy => ?_, fun hs => absurd hs (by simp),
+                  fun hs => absurd hs (by simp)⟩
+                · have hy0 : y ≠ 0 := fun e => h0 (e ▸ hy)
+                  exact ⟨by rw [Env.set_ne _ _ hy0]; exact (hin y hy).2.1,
+                    by show (fr2.env.set 0 .moved) y = .moved
+                       rw [Env.set_ne _ _ hy0]; exact (hin y hy).2.2⟩
+                · show (fr2.env.set 0 .moved) y = (ρ2.set 0 .moved) y
+                  by_cases hy0 : y = 0
+                  · subst hy0; rw [Env.set_eq, Env.set_eq]
+                  · rw [Env.set_ne _ _ hy0, Env.set_ne _ _ hy0, (hout y hy).2, (hout y hy).1,
+                      h1.env]
+              | moved => simp only [e0, hρ0, stuck_app, mapS_stuck, andThen_stuck]; trivial
+              | absent => simp only [e0, hρ0, stuck_app, mapS_stuck, andThen_stuck]; trivial
+          | panic tr3 =>
+            have hd' := hH.drop v tr2 (by simp [hd])
+            simp only [lift_app, hd, hd', andThen_panic]; rfl
+          | timeout tr3 =>
+            have hd' := hH.drop v tr2 (by simp [hd])
+            simp only [lift_app, hd, hd', andThen_timeout]; rfl
+          | stuck => simp only [lift_app, hd, andThen_stuck]; trivial
+        | .exit _ _ _, h => exact h.elim
+        | .panic _, h => simp only [DV] at h; subst h; rfl
+        | .timeout _, h => simp only [DV] at h; subst h; rfl
+        | .stuck, _ => trivial
   | .coerce ty e, brk, ret, ρ, fr, tr, h => by
       simp only [Core.eval, lowerE, bind_app, stuck_app]
       exact Rel.coerce (eval_sim hH self e brk ret ρ fr tr h)
@@ -1453,4 +1501,283 @@ theorem evalArms_sim (hH : HR HC HD) (self : Bool) : ∀ (arms : Core.Arms) (brk
         exact evalArms_sim hH self rest brk ret p k fs ρ fr tr h
 end
 
+
+/-! ## Functions -/
+
+/-- A function body catches its `return` inside the `ensure` that ends its parameters,
+which is the same as outside, as long as ending them does not leave early itself. -/
+theorem ens_catchRet {c : M σ Unit} (hc : ∀ s tr y s' tr', c s tr ≠ .exit y s' tr')
+    (o : Out σ Val) : o.catchRet.ens c = (o.ens c).catchRet := by
+  match o with
+  | .ok (a, s) tr =>
+    simp only [catchRet_ok, ens_ok]
+    have := hc s tr
+    generalize c s tr = oc at this
+    match oc, this with
+    | .ok ((), s') tr', _ => rfl
+    | .exit y s' tr', h => exact absurd rfl (h y s' tr')
+    | .panic _, _ => rfl
+    | .timeout _, _ => rfl
+    | .stuck, _ => rfl
+  | .exit x s tr =>
+    have := hc s tr
+    cases x with
+    | ret v =>
+      simp only [catchRet_ret, ens_ok, ens_exit]
+      generalize c s tr = oc at this
+      match oc, this with
+      | .ok ((), s') tr', _ => rfl
+      | .exit y s' tr', h => exact absurd rfl (h y s' tr')
+      | .panic _, _ => rfl
+      | .timeout _, _ => rfl
+      | .stuck, _ => rfl
+    | brk =>
+      simp only [catchRet_brk, ens_exit]
+      generalize c s tr = oc at this
+      match oc, this with
+      | .ok ((), s') tr', _ => rfl
+      | .exit y s' tr', h => exact absurd rfl (h y s' tr')
+      | .panic _, _ => rfl
+      | .timeout _, _ => rfl
+      | .stuck, _ => rfl
+    | cont =>
+      simp only [catchRet_cont, ens_exit]
+      generalize c s tr = oc at this
+      match oc, this with
+      | .ok ((), s') tr', _ => rfl
+      | .exit y s' tr', h => exact absurd rfl (h y s' tr')
+      | .panic _, _ => rfl
+      | .timeout _, _ => rfl
+      | .stuck, _ => rfl
+  | .panic _ => rfl
+  | .timeout _ => rfl
+  | .stuck => rfl
+
+theorem onEnv_ne_exit {m : M Env Unit} (hm : ∀ ρ tr y ρ' tr', m ρ tr ≠ .exit y ρ' tr') :
+    ∀ fr tr y fr' tr', Drops.onEnv m fr tr ≠ .exit y fr' tr' := by
+  intro fr tr y fr' tr'
+  rw [onEnv_app]
+  have := hm fr.env tr
+  generalize m fr.env tr = o at this
+  match o, this with
+  | .ok ((), _) _, _ => simp
+  | .exit y' ρ' tr'', h => exact absurd rfl (h y' ρ' tr'')
+  | .panic _, _ => simp
+  | .timeout _, _ => simp
+  | .stuck, _ => simp
+
+/-- At the top of a function body, outside every scope, the two runs give the same
+result. -/
+theorem top_sim {oC : Out Env Val} {oD : Out Drops.Frame Val}
+    (h : Rel HC false [] [] Eq oC oD) (hc : oC.catchRet.toRes ≠ .stuck) :
+    oD.catchRet.toRes = oC.catchRet.toRes := by
+  match oC, h with
+  | .ok (v, ρ) tr, ⟨v', fr, h1, hv, _⟩ => subst h1; subst hv; rfl
+  | .exit (.ret v) ρ tr, h =>
+    obtain ⟨fr, h1, _⟩ := h
+    subst h1; rfl
+  | .exit .brk ρ tr, _ => exact absurd rfl hc
+  | .exit .cont ρ tr, _ => exact absurd rfl hc
+  | .panic tr, h => simp only [Rel] at h; subst h; rfl
+  | .timeout tr, h => simp only [Rel] at h; subst h; rfl
+  | .stuck, _ => exact absurd rfl hc
+
+theorem FR.ofArgs (vs : List Val) (fl : Nat → Bool) (hfl : ∀ y, y < vs.length → fl y = true) :
+    FR (Env.ofArgs vs) ⟨Env.ofArgs vs, fl⟩ := by
+  refine ⟨rfl, fun y v hy => ?_, fun y hy => ?_⟩
+  · simp only [Env.ofArgs] at hy
+    split at hy
+    · rename_i w hw
+      exact hfl y (List.getElem?_eq_some_iff.mp hw).1
+    · cases hy
+  · simp only [Env.ofArgs] at hy
+    split at hy <;> cases hy
+
+theorem runFn_sim (hH : HR HC HD) (d : Core.FnDef) (vs : List Val) (tr : Trace)
+    (hc : Core.runFn HC d vs tr ≠ .stuck) :
+    Drops.runFn HD (lowerFn d) vs tr = Core.runFn HC d vs tr := by
+  unfold Core.runFn at hc ⊢
+  unfold Drops.runFn
+  by_cases hlen : vs.length = d.params.length
+  · rw [ite_eq_left hlen] at hc ⊢
+    rw [ite_eq_left (show vs.length = (lowerFn d).nparams from hlen)]
+    simp only [runIn_app, ensure_app, catchReturn_app] at hc ⊢
+    simp only [lowerFn]
+    rw [eval_setFlags, Core.endParams_eq, Drops.endParams_eq,
+      ens_catchRet (endScopes_ne_exit HC _), ens_catchRet (onEnv_ne_exit (endCleans_ne_exit _))]
+    rw [Core.endParams_eq, ens_catchRet (endScopes_ne_exit HC _)] at hc
+    refine top_sim (HC := HC) ?_ hc
+    have h0 := FR.ofArgs vs (fun y => if y ∈ params d.params.length then true else false)
+      (fun y hy => by simp [mem_params, ← hlen, hy])
+    have h1 := eval_sim hH false d.body (params d.params.length) (params d.params.length) _ _ tr h0
+    exact scope_sim hH (params d.params.length) (fun _ _ => rfl)
+      (by simpa only [List.append_nil] using h1)
+  · rw [ite_eq_right hlen] at hc
+    exact absurd rfl hc
+
+theorem runDropImpl_sim (hH : HR HC HD) (body : Core.Expr) (self : Val) (tr : Trace)
+    (hc : Core.runDropImpl HC body self tr ≠ .stuck) :
+    Drops.runFn HD (lowerDropImpl body) [self] tr = Core.runDropImpl HC body self tr := by
+  unfold Core.runDropImpl at hc ⊢
+  unfold Drops.runFn
+  rw [ite_eq_left (show [self].length = (lowerDropImpl body).nparams from rfl)]
+  simp only [lowerDropImpl, runIn_app, ensure_app, catchReturn_app, bind_app] at hc ⊢
+  rw [Drops_eval_seq_setFlag]
+  simp only [Drops.eval, bind_app, pure_app, andThen_ok, andThen_assoc, expectUnit_unit,
+    onEnv_app]
+  have h0 := FR.ofArgs [self] (fun y => if y = 0 then true else false)
+    (fun y hy => by simp at hy; simp [hy])
+  have h := eval_sim hH true body [] [] _ _ tr h0
+  generalize Core.eval HC body (Env.ofArgs [self]) tr = oC at h hc ⊢
+  generalize Drops.eval HD (lowerE true [] [] body) _ tr = oD at h
+  match oC, h with
+  | .ok (r, ρ2) tr2, ⟨r', fr2, h1, hv, hfr⟩ =>
+    subst h1; subst hv
+    simp only [catchRet_ok, andThen_ok] at hc ⊢
+    cases hd : HC.drop r tr2 with
+    | ok u tr3 =>
+      have hd' := hH.drop r tr2 (by simp [hd])
+      simp only [lift_app, hd, hd', andThen_ok, Core.takeSlot, bind_app, get_app] at hc ⊢
+      rw [hfr.env]
+      cases h0 : ρ2 0 with
+      | live w =>
+        simp only [h0, put_app, andThen_ok, pure_app, mapS_ok, catchRet_ok, ens_ok, Drops.endParams,
+          Drops.endClean, get_app, Env.set_eq, bind_app, andThen_ok, put_app, toRes_ok, onEnv_app]
+      | moved => simp [h0] at hc
+      | absent => simp [h0] at hc
+    | panic tr3 =>
+      have hd' := hH.drop r tr2 (by simp [hd])
+      simp only [lift_app, hd, hd', andThen_panic, catchRet_panic, ens_panic, toRes_panic]
+    | timeout tr3 =>
+      have hd' := hH.drop r tr2 (by simp [hd])
+      simp only [lift_app, hd, hd', andThen_timeout, catchRet_timeout, ens_timeout, toRes_timeout]
+    | stuck => simp [lift_app, hd] at hc
+  | .exit (.ret v) ρ2 tr2, h =>
+    simp only [catchRet_ret, andThen_ok] at hc ⊢
+    change XRel false [] (exitPost HC true (.ret v) ρ2 tr2) oD at h
+    simp only [exitPost, ite_true, bind_app] at h
+    cases hd : HC.drop v tr2 with
+    | ok u tr3 =>
+      simp only [lift_app, hd, andThen_ok, Core.takeSlot, bind_app, get_app] at hc h ⊢
+      cases h0 : ρ2 0 with
+      | live w =>
+        simp only [h0, put_app, andThen_ok, pure_app] at h ⊢
+        obtain ⟨fr', h1, hxr⟩ := h
+        subst h1
+        have he : fr'.env 0 = .moved := by
+          rw [hxr.outL 0 List.not_mem_nil, Env.set_eq]
+        simp only [andThen_exit, catchRet_ret, ens_ok, onEnv_app, Drops.endParams,
+          Drops.endClean, get_app, bind_app, andThen_ok, he, put_app, pure_app, mapS_ok,
+          toRes_ok]
+      | moved => simp [h0] at hc
+      | absent => simp [h0] at hc
+    | panic tr3 =>
+      simp only [lift_app, hd, andThen_panic] at h ⊢
+      simp only [XRel] at h; subst h; rfl
+    | timeout tr3 =>
+      simp only [lift_app, hd, andThen_timeout] at h ⊢
+      simp only [XRel] at h; subst h; rfl
+    | stuck => simp [lift_app, hd] at hc
+  | .exit .brk ρ2 tr2, _ => simp at hc
+  | .exit .cont ρ2 tr2, _ => simp at hc
+  | .panic tr2, h => simp only [Rel] at h; subst h; rfl
+  | .timeout tr2, h => simp only [Rel] at h; subst h; rfl
+  | .stuck, _ => simp at hc
+
+/-! ## Drop glue and handlers -/
+
+theorem dropAll_sim (hH : HR HC HD) : ∀ (vs : List Val) (tr : Trace),
+    dropAll HC vs tr ≠ .stuck → dropAll HD vs tr = dropAll HC vs tr
+  | [], _, _ => rfl
+  | v :: vs, tr, hc => by
+      simp only [dropAll] at hc ⊢
+      cases hv : HC.drop v tr with
+      | stuck => rw [hv] at hc; exact absurd rfl hc
+      | ok u tr' =>
+        rw [hH.drop v tr (by simp [hv]), hv]
+        rw [hv] at hc
+        exact dropAll_sim hH vs tr' hc
+      | panic tr' => rw [hH.drop v tr (by simp [hv]), hv]
+      | timeout tr' => rw [hH.drop v tr (by simp [hv]), hv]
+
+/-- `Drop` impls that match: both absent, or both present and the Drops one does
+what the Core one does when that is not stuck. -/
+def ImplRel : Option (Val → Trace → Res Val) → Option (Val → Trace → Res Val) → Prop
+  | none, none => True
+  | some f, some g => ∀ v tr, f v tr ≠ .stuck → g v tr = f v tr
+  | _, _ => False
+
+theorem dropGlue_sim (hH : HR HC HD) {iC iD : Nat → Option (Val → Trace → Res Val)}
+    (hi : ∀ sid, ImplRel (iC sid) (iD sid)) (v : Val) (tr : Trace)
+    (hc : dropGlue HC iC v tr ≠ .stuck) : dropGlue HD iD v tr = dropGlue HC iC v tr := by
+  cases v with
+  | int t i => rfl
+  | bool b => rfl
+  | unit => rfl
+  | box v => exact hH.drop v tr hc
+  | hole => exact absurd rfl hc
+  | enum eid k fs => exact dropAll_sim hH fs tr hc
+  | struct sid fs =>
+    simp only [dropGlue] at hc ⊢
+    have h := hi sid
+    revert hc h
+    cases iC sid with
+    | none =>
+      cases iD sid with
+      | none => intro hc _; exact dropAll_sim hH fs tr hc
+      | some g => intro _ h; exact h.elim
+    | some f =>
+      cases iD sid with
+      | none => intro _ h; exact h.elim
+      | some g =>
+        intro hc h
+        simp only at hc ⊢
+        cases hf : f (.struct sid fs) tr with
+        | stuck => rw [hf] at hc; exact absurd rfl hc
+        | ok w tr' =>
+          rw [h _ tr (by simp [hf]), hf]
+          rw [hf] at hc
+          cases w with
+          | struct _ fs' => exact dropAll_sim hH fs' tr' hc
+          | _ => rfl
+        | panic tr' => rw [h _ tr (by simp [hf]), hf]
+        | timeout tr' => rw [h _ tr (by simp [hf]), hf]
+
+theorem handlers_sim (P : Core.Program) :
+    ∀ n, HR (Core.handlers P n) (Drops.handlers (lowerDrops P) n)
+  | 0 => ⟨fun _ _ _ _ => rfl, fun _ _ _ => rfl, rfl⟩
+  | n + 1 => by
+    have hH := handlers_sim P n
+    refine ⟨fun f vs tr hc => ?_, fun v tr hc => ?_, rfl⟩
+    · simp only [Core.handlers] at hc ⊢
+      simp only [Drops.handlers, lowerDrops, List.getElem?_map]
+      revert hc
+      cases P.fns[f]? with
+      | none => intro hc; exact absurd rfl hc
+      | some d => intro hc; exact runFn_sim hH d vs tr hc
+    · simp only [Core.handlers] at hc ⊢
+      simp only [Drops.handlers, lowerDrops]
+      refine dropGlue_sim hH (fun sid => ?_) v tr hc
+      simp only [List.getElem?_map]
+      cases P.structs[sid]? with
+      | none => trivial
+      | some d =>
+        simp only [Option.bind_some, Option.map_some, Option.join]
+        cases d.dropImpl with
+        | none => trivial
+        | some b => exact fun self tr hc => runDropImpl_sim hH b self tr hc
+
 end RustSpec.LowerDropsProof
+
+namespace RustSpec.Theorems
+open RustSpec LowerDropsProof
+
+theorem dropsCorrect : Statements.DropsCorrect lowerDrops := by
+  intro P n hc
+  unfold Core.run at hc ⊢
+  unfold Drops.run
+  have hc' : (Core.handlers P n).call P.main [] [] ≠ .stuck := by
+    intro h; apply hc; rw [h]; rfl
+  rw [show (lowerDrops P).main = P.main from rfl, (handlers_sim P n).call _ _ _ hc']
+
+end RustSpec.Theorems
