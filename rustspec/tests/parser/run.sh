@@ -43,7 +43,8 @@ bad() { echo "FAIL  $1"; fail=1; }
 work=$(mktemp -d)
 if [ -n "${KEEP:-}" ]; then echo "work directory: $work"; else trap 'rm -rf "$work"' EXIT; fi
 
-if [ $exe = 1 ]; then targets=(); else targets=(RustSpec.Impl.Parser RustSpec.Impl.Print); fi
+targets=(RustSpec.Impl.Parser RustSpec.Impl.Print)
+[ $exe = 1 ] && targets+=(rustspec)
 if lake build "${targets[@]}" > "$work/build.log" 2>&1; then ok "lake build ${targets[*]}"
 else bad "lake build ${targets[*]}"; grep -v '^trace' "$work/build.log" | tail -20; exit 1; fi
 
