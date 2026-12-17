@@ -5,15 +5,22 @@ import RustSpec.Spec.Statements
 
 `Check.expr` returns a summary of an expression, independent of the state before it (see
 the top of `RustSpec/Impl/Check.lean`). It is proved to follow `HasTy` in both directions,
-by mutual structural recursion on the expression:
+by mutual structural recursion on the expression (with `exprs` and `arms`):
 
 * `expr_sound`: if it returns `(T, F)`, then from every state `I` that has the variables
-  `F.need`, under every `K` that fits (its `break` and `continue` states are within those of
-  `F`), `HasTy P K Γ I e T (F.out.app I)`.
+  `F.need`, under every `K` that fits (`Fits`: its `break` and `continue` states are
+  within those of `F`), `HasTy P K Γ I e T (F.out.app I)`. For a loop, the rule's
+  invariant is the largest one, `L := ((F.out.meet F.cont).weaken).app I`, and its `break`
+  state is `F.brk.app L` (`loop_inv`).
 * `expr_complete`: if `HasTy P K Γ I e T I'`, then it returns some `(T, F)` with `F.need`
   in `I`, `I'` within `F.out.app I`, and the `break` and `continue` states of `K` within
-  those of `F`. The rules are syntax directed, so the derivation is inverted one step at a
-  time; the induction hypothesis is used at the derivation's own intermediate states.
+  those of `F` (`Covers`). The rules are syntax directed, so the derivation is inverted
+  one step at a time. For a loop, the induction hypothesis at the rule's invariant `L`
+  shows that the body and every `continue` keep all of `L`, so `L` is within the largest
+  invariant (`loop_max`), and the rest is monotonicity (`app_mono`).
+
+The state after an expression is not unique (a loop may take any `break` state that its
+`break`s allow), so completeness gives "within" rather than equality.
 -/
 namespace RustSpec.Check
 open RustSpec Core
@@ -48,11 +55,6 @@ theorem set_mono {I J : Inits} (x : Nat) (b : Bool) (h : I.within J) :
   by_cases hx : y = x
   · simp only [hx, ite_true] at hy ⊢; exact hy
   · simp only [hx, ite_false] at hy ⊢; exact h y hy
-
-theorem leave_mono {I J : Inits} (bs : Binds) (h : I.within J) : (I.leave bs).within (J.leave bs) := by
-  intro y hy
-  simp only [Inits.leave, Bool.and_eq_true] at hy ⊢
-  exact ⟨h y hy.1, hy.2⟩
 
 /-! ## Effects and transfer functions -/
 
@@ -143,10 +145,6 @@ theorem app_seq (f g : Tf) (I : Inits) : (f.seq g).app I = g.app (f.app I) := by
 
 theorem app_meet (f g : Tf) (I : Inits) : (f.meet g).app I = (f.app I).both (g.app I) := by
   funext v; simp [Tf.app, get_meet, Eff.app_meet, Inits.both]
-
-theorem app_id (I : Inits) : Tf.id.app I = I := rfl
-
-theorem app_top (I : Inits) : Tf.top.app I = Inits.all := rfl
 
 theorem app_one (x : Nat) (b : Bool) (I : Inits) :
     (Tf.one x (if b then .gen else .kill)).app I = I.set x b := by
@@ -862,4 +860,348 @@ theorem arms_sound {P : Program} (as : Arms) : ∀ {k : Can} {Γ : Ctx} {p : Pla
     · cases h
 end
 
+/-! ## Completeness -/
+
+theorem Can.of_empty : Can.of {} = Can.none := rfl
+theorem Can.of_ret (K : Ctl) : (Can.of K).ret = K.ret := rfl
+theorem Can.of_brk (K : Ctl) : (Can.of K).brk = K.brk.isSome := rfl
+theorem Can.of_cont (K : Ctl) : (Can.of K).cont = K.cont.isSome := rfl
+
+/-- `f`, then `b` from a state within `f`'s result, then `g`. -/
+theorem Covers.after {K : Ctl} {I J J' : Inits} {f g : Tf} {b : Flow} (hb : Covers K J J' b)
+    (hJ : J.within (f.app I)) :
+    ∃ F, Flow.after f (b.thenOut g) = some F ∧ Covers K I (g.app J') F := by
+  obtain ⟨F, h, hN, ho, hbk, hc⟩ := after_complete (b := b.thenOut g) hJ hb.need
+  refine ⟨F, h, hN, ?_, ?_, ?_⟩
+  · rw [ho, app_seq]
+    show (g.app J').within ((b.out.seq g).app (f.app I))
+    rw [app_seq]
+    exact app_mono g (within_trans hb.out (app_mono b.out hJ))
+  · intro B hB
+    rw [hbk, app_seq]
+    exact within_trans (hb.brk B hB) (app_mono _ hJ)
+  · intro L hL
+    rw [hc, app_seq]
+    exact within_trans (hb.cont L hL) (app_mono _ hJ)
+
+theorem need_ofParams {N : List Nat} {Ts : List Ty} :
+    Need N (Inits.ofParams Ts) ↔ N.all (· < Ts.length) = true := by
+  simp [Need, Inits.ofParams]
+
+/-- The type `arms` reports for arms of type `T`: none if there are no arms. -/
+def armsTy (as : Arms) (T : Ty) : Option Ty := match as with
+  | .nil => none
+  | _ => some T
+
+theorem armsTy_cons {j : Nat} {moves : Bool} {bs : Binds} {b : Expr} {rest : Arms} {T : Ty} :
+    armsTy (.cons j moves bs b rest) T = some T := rfl
+
+theorem armsTy_all (as : Arms) (T : Ty) : (armsTy as T).all (· = T) = true := by
+  cases as <;> simp [armsTy]
+
+mutual
+theorem expr_complete {P : Program} (e : Expr) : ∀ {K : Ctl} {Γ : Ctx} {I : Inits} {T : Ty}
+    {I' : Inits}, HasTy P K Γ I e T I' →
+    ∃ F, expr P (Can.of K) Γ e = some (T, F) ∧ Covers K I I' F := by
+  match e with
+  | .int t i =>
+    intro K Γ I T I' h
+    cases h with
+    | int hi => exact ⟨.plain .id [], by simp [expr, hi], Covers.plain (need_nil _) (within_refl _)⟩
+  | .bool b =>
+    intro K Γ I T I' h
+    cases h with
+    | bool => exact ⟨.plain .id [], by simp [expr], Covers.plain (need_nil _) (within_refl _)⟩
+  | .unit =>
+    intro K Γ I T I' h
+    cases h with
+    | unit => exact ⟨.plain .id [], by simp [expr], Covers.plain (need_nil _) (within_refl _)⟩
+  | .copy p =>
+    intro K Γ I T I' h
+    cases h with
+    | copy hR hI hp hc =>
+      exact ⟨.plain .id [p.slot], by simp [expr, hR, (pathTy_iff _ _ _).2 hp, hc],
+        Covers.plain (need_one.2 hI) (within_refl _)⟩
+  | .move x =>
+    intro K Γ I T I' h
+    cases h with
+    | move hT hI hc =>
+      exact ⟨.plain (.one x .kill) [x], by simp [expr, hT, hc],
+        Covers.plain (need_one.2 hI) (by rw [app_kill]; exact within_refl _)⟩
+  | .un .neg e =>
+    intro K Γ I T I' h
+    cases h with
+    | neg he hs =>
+      obtain ⟨F, h1, c⟩ := expr_complete e he
+      exact ⟨F, by simp [expr, h1, hs], c⟩
+  | .un .not e =>
+    intro K Γ I T I' h
+    cases h with
+    | not he =>
+      obtain ⟨F, h1, c⟩ := expr_complete e he
+      exact ⟨F, by simp [expr, h1], c⟩
+  | .bin op a b =>
+    intro K Γ I T I' h
+    cases h with
+    | bin ha hb hop =>
+      obtain ⟨Fa, h1, c1⟩ := expr_complete a ha
+      obtain ⟨Fb, h2, c2⟩ := expr_complete b hb
+      obtain ⟨F, hF, c⟩ := c1.andThen c2 (within_refl _)
+      rw [Can.of_empty] at h1 h2
+      exact ⟨.plain F.out F.need, by simp [expr, h1, h2, (binTy_iff _ _ _).2 hop, hF],
+        Covers.plain c.need c.out⟩
+  | .mkStruct sid order args =>
+    intro K Γ I T I' h
+    cases h with
+    | mkStruct hd hn hl hTs hargs =>
+      obtain ⟨F, h1, c⟩ := exprs_complete args hargs
+      exact ⟨F, by simp [expr, hd, hn, hl, hTs, h1], c K⟩
+  | .mkEnum eid j args =>
+    intro K Γ I T I' h
+    cases h with
+    | mkEnum hvs hTs hargs =>
+      obtain ⟨F, h1, c⟩ := exprs_complete args hargs
+      exact ⟨F, by simp [expr, hvs, hTs, h1], c K⟩
+  | .boxNew e =>
+    intro K Γ I T I' h
+    cases h with
+    | boxNew he =>
+      obtain ⟨F, h1, c⟩ := expr_complete e he
+      exact ⟨F, by simp [expr, h1], c⟩
+  | .unbox e =>
+    intro K Γ I T I' h
+    cases h with
+    | unbox he =>
+      obtain ⟨F, h1, c⟩ := expr_complete e he
+      exact ⟨F, by simp [expr, h1], c⟩
+  | .call f args =>
+    intro K Γ I T I' h
+    cases h with
+    | call hd hargs =>
+      obtain ⟨F, h1, c⟩ := exprs_complete args hargs
+      exact ⟨F, by simp [expr, hd, h1], c K⟩
+  | .ite c t e =>
+    intro K Γ I T I' h
+    cases h with
+    | ite hc ht he =>
+      obtain ⟨Fc, h1, c1⟩ := expr_complete c hc
+      obtain ⟨Ft, h2, c2⟩ := expr_complete t ht
+      obtain ⟨Fe, h3, c3⟩ := expr_complete e he
+      obtain ⟨F, hF, c⟩ := c1.andThen (c2.both c3) (within_refl _)
+      exact ⟨F, by simp [expr, h1, h2, h3, hF], c⟩
+  | .letE x U init body =>
+    intro K Γ I T I' h
+    cases h with
+    | letE hx hi hb =>
+      obtain ⟨Fi, h1, c1⟩ := expr_complete init hi
+      obtain ⟨Fb, h2, c2⟩ := expr_complete body hb
+      obtain ⟨F', hF', c'⟩ := c2.after (f := .one x .gen) (g := .one x .kill)
+        (by rw [app_gen]; exact within_refl _)
+      rw [app_kill] at c'
+      obtain ⟨F, hF, c⟩ := c1.andThen c' (within_refl _)
+      exact ⟨F, by simp [expr, hx, h1, h2, hF', hF], c⟩
+  | .seq a b =>
+    intro K Γ I T I' h
+    cases h with
+    | seq ha hb =>
+      obtain ⟨Fa, h1, c1⟩ := expr_complete a ha
+      obtain ⟨Fb, h2, c2⟩ := expr_complete b hb
+      obtain ⟨F, hF, c⟩ := c1.andThen c2 (within_refl _)
+      exact ⟨F, by simp [expr, h1, h2, hF], c⟩
+  | .assign ⟨x, []⟩ e =>
+    intro K Γ I T I' h
+    cases h with
+    | assignVar hT he =>
+      obtain ⟨F, h1, c⟩ := expr_complete e he
+      refine ⟨F.thenOut (.one x .gen), by simp [expr, hT, h1], c.need, ?_, c.brk, c.cont⟩
+      show Inits.within _ ((F.out.seq (.one x .gen)).app I)
+      rw [app_seq, app_gen]
+      exact set_mono x true c.out
+    | assignPath hR hne => exact absurd rfl hne
+  | .assign ⟨x, q :: qs⟩ e =>
+    intro K Γ I T I' h
+    cases h with
+    | assignPath hR hne hp he hI =>
+      obtain ⟨F, h1, c⟩ := expr_complete e he
+      obtain ⟨N, hpN, hN⟩ := pull_complete F.out [x] I (need_one.2 (c.out x hI))
+      exact ⟨{ F with need := union F.need N },
+        by simp [expr, hR, (pathTy_iff _ _ _).2 hp, h1, hpN],
+        need_union.2 ⟨c.need, hN⟩, c.out, c.brk, c.cont⟩
+  | .print e =>
+    intro K Γ I T I' h
+    cases h with
+    | print he hT =>
+      obtain ⟨F, h1, c⟩ := expr_complete e he
+      refine ⟨F, ?_, c⟩
+      rcases hT with rfl | ⟨t, rfl⟩ <;> simp [expr, h1, printable]
+  | .matchE p as =>
+    intro K Γ I T I' h
+    cases h with
+    | matchE hR hI hp hvs hcov harms =>
+      obtain ⟨F, h1, c⟩ := arms_complete as harms
+      have hne : armsTy as T = some T := by
+        cases as with
+        | nil => simp [Arms.covers, Arms.hasWild, Arms.variants] at hcov
+        | _ => rfl
+      rw [hne] at h1
+      exact ⟨{ F with need := ins p.slot F.need },
+        by simp [expr, hR, (pathTy_iff _ _ _).2 hp, hvs, hcov, h1],
+        need_ins.2 ⟨hI, c.need⟩, c.out, c.brk, c.cont⟩
+  | .loop true body =>
+    intro K Γ I T I' h
+    cases h with
+    | loop hL hb hL' =>
+      obtain ⟨F, h1, c⟩ := expr_complete body hb
+      have h1' : expr P ⟨K.ret, true, true⟩ Γ body = some (.unit, F) := h1
+      have hmax := loop_max F.out F.cont hL (within_trans hL' c.out) (c.cont _ rfl)
+      obtain ⟨N, hp, hN⟩ := pull_complete _ F.need I (need_mono hmax c.need)
+      refine ⟨.plain (((F.out.meet F.cont).weaken).seq F.brk) N, ?_, Covers.plain hN ?_⟩
+      · simp [expr, Can.of_ret, h1', hp]
+      · rw [app_seq]; exact within_trans (c.brk _ rfl) (app_mono _ hmax)
+  | .loop false body =>
+    intro K Γ I T I' h
+    cases h with
+    | forever hL hb hL' =>
+      obtain ⟨F, h1, c⟩ := expr_complete body hb
+      have h1' : expr P ⟨K.ret, false, true⟩ Γ body = some (.unit, F) := h1
+      have hmax := loop_max F.out F.cont hL (within_trans hL' c.out) (c.cont _ rfl)
+      obtain ⟨N, hp, hN⟩ := pull_complete _ F.need I (need_mono hmax c.need)
+      exact ⟨.plain .top N, by simp [expr, Can.of_ret, h1', hp], Covers.plain hN (fun _ _ => rfl)⟩
+  | .brk =>
+    intro K Γ I T I' h
+    cases h with
+    | brk hB hBI =>
+      refine ⟨⟨.top, [], .id, .top⟩, by simp [expr, Can.of_brk, hB], need_nil _, fun _ _ => rfl,
+        ?_, fun _ _ => within_all _⟩
+      intro B' hB'
+      rw [hB] at hB'
+      cases hB'
+      exact hBI
+  | .cont =>
+    intro K Γ I T I' h
+    cases h with
+    | cont hL hLI =>
+      refine ⟨⟨.top, [], .top, .id⟩, by simp [expr, Can.of_cont, hL], need_nil _, fun _ _ => rfl,
+        fun _ _ => within_all _, ?_⟩
+      intro L' hL'
+      rw [hL] at hL'
+      cases hL'
+      exact hLI
+  | .ret e =>
+    intro K Γ I T I' h
+    cases h with
+    | ret hR he =>
+      obtain ⟨F, h1, c⟩ := expr_complete e he
+      exact ⟨{ F with out := .top }, by simp [expr, Can.of_ret, hR, h1], c.need, fun _ _ => rfl,
+        c.brk, c.cont⟩
+  | .coerce U e =>
+    intro K Γ I T I' h
+    cases h with
+    | coerce he =>
+      obtain ⟨F, h1, c⟩ := expr_complete e he
+      exact ⟨F, by simp [expr, h1], c⟩
+
+theorem exprs_complete {P : Program} (as : Args) : ∀ {Γ : Ctx} {I : Inits} {Ts : List Ty}
+    {I' : Inits}, HasTys P Γ I as Ts I' →
+    ∃ F, exprs P Γ as = some (Ts, F) ∧ ∀ K, Covers K I I' F := by
+  match as with
+  | .nil =>
+    intro Γ I Ts I' h
+    cases h with
+    | nil => exact ⟨.plain .id [], rfl, fun _ => Covers.plain (need_nil _) (within_refl _)⟩
+  | .cons e rest =>
+    intro Γ I Ts I' h
+    cases h with
+    | cons he hr =>
+      obtain ⟨Fe, h1, c1⟩ := expr_complete e he
+      obtain ⟨Fr, h2, c2⟩ := exprs_complete rest hr
+      obtain ⟨F, hF, c⟩ := c1.andThen (c2 {}) (within_refl _)
+      rw [Can.of_empty] at h1
+      exact ⟨.plain F.out F.need, by simp [exprs, h1, h2, hF],
+        fun _ => Covers.plain c.need c.out⟩
+
+theorem arms_complete {P : Program} (as : Arms) : ∀ {K : Ctl} {Γ : Ctx} {I : Inits} {p : Place}
+    {vs : List (List Ty)} {T : Ty} {I' : Inits}, HasArms P K Γ I p vs as T I' →
+    ∃ F, arms P (Can.of K) Γ p vs as = some (armsTy as T, F) ∧ Covers K I I' F := by
+  match as with
+  | .nil =>
+    intro K Γ I p vs T I' h
+    cases h with
+    | nil => exact ⟨.plain .top [], rfl, Covers.plain (need_nil _) (fun _ _ => rfl)⟩
+  | .wild body =>
+    intro K Γ I p vs T I' h
+    cases h with
+    | wild hb =>
+      obtain ⟨F, h1, c⟩ := expr_complete body hb
+      exact ⟨F, by simp [arms, armsTy, h1], c⟩
+  | .cons j moves bs body rest =>
+    intro K Γ I p vs T I' h
+    cases h with
+    | cons hFs hok hb hr =>
+      obtain ⟨Fb, h1, c1⟩ := expr_complete body hb
+      obtain ⟨Fr, h2, c2⟩ := arms_complete rest hr
+      obtain ⟨F', hF', c'⟩ := c1.after (f := .enter p.slot moves bs) (g := .leave bs)
+        (by rw [app_enter]; exact within_refl _)
+      rw [app_leave] at c'
+      exact ⟨F'.both Fr, by simp [arms, armsTy_cons, hFs, armOk_iff.2 hok, h1, h2, armsTy_all, hF'],
+        c'.both c2⟩
+end
+
+/-! ## Whole programs -/
+
+theorem body_iff {P : Program} {Ts : List Ty} {b : Expr} {ret : Ty} :
+    body P Ts b ret = true ↔
+      ∃ I, HasTy P { ret := some ret } (.ofParams Ts) (.ofParams Ts) b ret I := by
+  constructor
+  · intro h
+    simp only [body] at h
+    split at h
+    · next T F hb =>
+      simp only [Bool.and_eq_true, decide_eq_true_eq] at h
+      obtain ⟨rfl, hN⟩ := h
+      exact ⟨_, expr_sound b hb (need_ofParams.2 hN)
+        ⟨rfl, (fun h => nomatch h), (fun h => nomatch h)⟩⟩
+    · cases h
+  · rintro ⟨I, hI⟩
+    obtain ⟨F, h1, c⟩ := expr_complete b hI
+    have h1' : expr P ⟨some ret, false, false⟩ (.ofParams Ts) b = some (ret, F) := h1
+    simp only [body, h1', decide_true, Bool.true_and]
+    exact need_ofParams.1 c.need
+
+theorem checkProgram_iff (P : Program) : checkProgram P = true ↔ WTProgram P := by
+  simp only [checkProgram, Bool.and_eq_true, List.all_eq_true]
+  constructor
+  · rintro ⟨⟨hfns, hdrops⟩, hmain⟩
+    refine ⟨fun d hd => ⟨body_iff.1 (hfns d hd)⟩, fun sid d b hd hb => ?_, ?_⟩
+    · have hlt : sid < P.structs.length := (List.getElem?_eq_some_iff.1 hd).1
+      have h := hdrops sid (List.mem_range.2 hlt)
+      simp only [dropOf, hd, hb, Bool.and_eq_true] at h
+      exact ⟨body_iff.1 h.2, h.1⟩
+    · simp only [main] at hmain
+      split at hmain
+      · next d hd => exact ⟨d, hd, by simpa using hmain⟩
+      · cases hmain
+  · rintro ⟨hfns, hdrops, ⟨d, hd, hp, hr⟩⟩
+    refine ⟨⟨fun d hd => body_iff.2 (hfns d hd).typed, fun sid _ => ?_⟩, ?_⟩
+    · simp only [dropOf]
+      split
+      · next d hd =>
+        split
+        · next b hb =>
+          have hw := hdrops sid d b hd hb
+          simp [hw.keeps, body_iff.2 hw.typed]
+        · rfl
+      · rfl
+    · simp [main, hd, hp, hr]
+
 end RustSpec.Check
+
+namespace RustSpec.Theorems
+
+theorem checkSound : Statements.CheckSound checkProgram :=
+  fun P h => (Check.checkProgram_iff P).1 h
+
+theorem checkComplete : Statements.CheckComplete checkProgram :=
+  fun P h => (Check.checkProgram_iff P).2 h
+
+end RustSpec.Theorems
