@@ -37,6 +37,9 @@ iterators; moving out of a struct field.
 6. Inference still goes left to right, with one exception: in `0..n`, the `0` gets the type
    of `n`.
 
+7. Code that can never run, after `return`, `break` or `continue`, is still checked for use
+   after move. rustc checks only its types (see `spec-issues/p3-1.md`).
+
 ## How it is defined
 
 - **Early exits** are a new outcome of running code, `Out.exit`, next to a normal result
