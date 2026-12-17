@@ -1450,6 +1450,51 @@ rustc: 2 1 3 2 4 1 5 1 2 3 -/
    .s (opA .add "x" (bl [.ns (.ifOnly (bin .eq (x "n") (n 3)) (blk [.s .retUnit] none))] (some (n 1)))),
    .s (pr (x "x"))]]) = done [2, 1, 3, 2, 4, 1, 5, 1, 2, 3]
 
+/-! ### Rejected, where rustc agrees or is more permissive
+
+Each of these is rejected by the rules; the comment gives what rustc does. -/
+
+/- n01, rustc: 5. An assignment has type `()` even if its right side never finishes, so the
+body of `f` gives `()`, not `i32`.
+fn f() -> i32 { let mut x = 0; x = return 5; } -/
+#guard run [fn "f" [] (.int .i32) [.l true "x" none (n 0), .s (asg "x" (.ret (n 5)))],
+  main [.s (pr (call "f" []))]] = none
+/- n02, rustc: E0308. The value of a block is checked even after `return`.
+fn f() -> i32 { return 1; true } -/
+#guard run [fn "f" [] (.int .i32) [.s (.ret (n 1))] (some (.bool true)), main [.s (pr (call "f" []))]] = none
+/- n03, rustc: E0308. A `break` that is never reached still makes the loop give `()`.
+fn f() -> i32 { let x: i32 = loop { return 3; break; }; x } -/
+#guard run [fn "f" [] (.int .i32)
+    [.l false "x" (some (.int .i32)) (.loop (blk [.s (.ret (n 3)), .s .brk] none))] (some (x "x")),
+  main [.s (pr (call "f" []))]] = none
+/- n04, rustc: 4. A `let` without a type may not have a value that never comes.
+fn f() -> i32 { let x = return 4; } -/
+#guard run [fn "f" [] (.int .i32) [.l false "x" none (.ret (n 4))], main [.s (pr (call "f" []))]] = none
+/- n05, rustc: 0 1 2. Types flow left to right only: `i` is `i32` here.
+fn main() { for i in 0..3 { let x: u8 = i; println!("{}", x); } } -/
+#guard run [main [] (some (forIn (some "i") (n 0) (n 3)
+  (blk [.l false "x" (some (.int .u8)) (x "i"), .s (pr (x "x"))] none)))] = none
+/- `break` and `continue` outside a loop, `return;` in a function with a result, and
+`return` in an operand or in a range bound (rustc accepts the last two). -/
+#guard run [main [.s .brk]] = none
+#guard run [main [.s .cont]] = none
+#guard run [fn "f" [] (.int .i32) [.s .retUnit] (some (n 1)), main []] = none
+#guard run [main [.l false "y" none (bin .add (n 1) (bl [.s .retUnit] (some (n 2))))]] = none
+#guard run [main [] (some (forIn (some "i") (n 0) (bl [.s .retUnit] (some (n 3))) (blk [] none)))] = none
+/- A `break` in a `while` condition (rustc: E0590), and a pattern after `_`. -/
+#guard run [main [] (some (.loop (blk [] (some (.whileE (bl [.s .brk] (some (.bool true))) (blk [] none))))))]
+  = none
+#guard run [enumE, main [.l false "e" none (vr "E" "A" [])]
+  (some (mtch (x "e") [(.wild, bl []), (pv "E" "A" [], bl [])]))] = none
+/- Not every variant is covered, an integer `match` without `_`, a literal out of range
+for the scrutinee, and `match` on a `bool`. -/
+#guard run [enumE, main [.l false "e" none (vr "E" "A" [])]
+  (some (mtch (x "e") [(pv "E" "A" [], bl []), (pv "E" "B" [none, none], bl [])]))] = none
+#guard run [main [.l false "k" none (n 1)] (some (mtch (x "k") [(.int false 1, bl [])]))] = none
+#guard run [main [.l false "k" (some (.int .u8)) (n 1)]
+  (some (mtch (x "k") [(.int false 256, bl []), (.wild, bl [])]))] = none
+#guard run [main [] (some (mtch (.bool true) [(.wild, bl [])]))] = none
+
 end Elab.Tests
 
 end RustSpec
