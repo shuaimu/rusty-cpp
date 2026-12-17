@@ -487,7 +487,30 @@ def time (name : String) (P : Program) : IO Unit := do
   let t1 ← IO.monoMsNow
   IO.println s!"{name}: check={b} {t1 - t0} ms"
 
+/-- `k` nested loops. Each level declares a struct, moves the one of the level outside it,
+gives it a new value, and breaks when its counter reaches 2. -/
+def nestedLoops (k : Nat) : Program :=
+  let rec go : Nat → Nat → Expr
+    | 0, _ => .unit
+    | j + 1, x =>   -- slots: x = counter, x + 1 = struct of this level
+      .letE x i32 (n 0) <| .letE (x + 1) (.struct 0) (mkS 1 2) <| .loop true <| block [
+        .assign (pl x) (.bin .add (.copy (pl x)) (n 1)),
+        .ite (.bin .ge (.copy (pl x)) (n 2)) brkU .unit,
+        go j (x + 2),
+        .letE (x + 2) (.struct 0) (.move (x + 1)) .unit,
+        .assign (pl (x + 1)) (mkS 3 4)]
+  prog (go k 0)
+
+/-- The same loops after `return`, where every variable counts as holding a value and
+the state before each loop is not the largest invariant. -/
+def deadLoops (k : Nat) : Program :=
+  match nestedLoops k with
+  | ⟨ss, es, ⟨ps, r, b⟩ :: fs, m⟩ => ⟨ss, es, ⟨ps, r, .seq retU b⟩ :: fs, m⟩
+  | P => P
+
 #eval do
+  for k in [12, 50, 200] do time s!"{k} nested loops" (nestedLoops k)
+  for k in [12, 50, 200] do time s!"{k} nested loops after return" (deadLoops k)
   for k in [22, 300, 3000] do time s!"{k} sequential ifs" (manyIfs k)
   for k in [22, 300, 1000] do time s!"{k} nested ifs" (nestedIfsProg k)
   for k in [300, 1000] do time s!"{k} nested lets and {k} assignments" (manyLets k)
