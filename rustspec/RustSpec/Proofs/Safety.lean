@@ -782,7 +782,7 @@ Both are proved by induction on the list of bound fields, one variable at a time
 `Γ.bind Fs ((i, x) :: bs)` is `(Γ.set x F).bind Fs bs`. -/
 
 /-- The variables of a pattern hold a value, and so does everything that held one. -/
-def _root_.RustSpec.Core.Inits.addVars (J : Inits) (bs : Binds) : Inits := fun y => bs.any (·.2 == y) || J y
+def addVars (J : Inits) (bs : Binds) : Inits := fun y => bs.any (·.2 == y) || J y
 
 theorem Ctx.bind_nil (Γ : Ctx) (Fs : List Ty) : Γ.bind Fs [] = Γ := rfl
 
@@ -799,15 +799,15 @@ theorem Ctx.bind_cons {Γ : Ctx} (hF : Fs[i]? = some F) (hx : x ∉ bs.map (·.2
   · have hxy : (x == y) = false := by simpa using Ne.symm hy
     simp [Ctx.bind, Ctx.set, hxy, hy]
 
-theorem Inits.addVars_nil (J : Inits) : J.addVars [] = J := by
-  funext y; simp [Inits.addVars]
+theorem addVars_nil (J : Inits) : addVars J [] = J := by
+  funext y; simp [addVars]
 
-theorem Inits.addVars_cons (J : Inits) : (J.set x true).addVars bs = J.addVars ((i, x) :: bs) := by
+theorem addVars_cons (J : Inits) : addVars (J.set x true) bs = addVars J ((i, x) :: bs) := by
   funext y
   by_cases hy : y = x
-  · subst hy; simp [Inits.addVars, Inits.set]
+  · subst hy; simp [addVars, Inits.set]
   · have hxy : (x == y) = false := by simpa using Ne.symm hy
-    simp [Inits.addVars, Inits.set, hy, hxy]
+    simp [addVars, Inits.set, hy, hxy]
 
 theorem Inits.leave_nil (J : Inits) : J.leave [] = J := by
   funext y; simp [Inits.leave]
@@ -833,9 +833,9 @@ theorem bindFields_safe (hfs : ValTys P fs Fs) :
     (moves = false → ∀ b ∈ bs, ∀ F, Fs[b.1]? = some F → F.isCopy = true) →
     (∀ b ∈ bs, Γ₀ b.2 = none) → (bs.map (·.2)).Nodup →
     Triple (Inv P kp Γ₀ J) (bindFields declare moves fs bs)
-      (fun _ ρ => Inv P kp (Γ₀.bind Fs bs) (J.addVars bs) ρ) X
+      (fun _ ρ => Inv P kp (Γ₀.bind Fs bs) (addVars J bs) ρ) X
   | [], Γ₀, J, _, _, _, _ => Triple.pure fun ρ h => by
-      rw [Ctx.bind_nil, Inits.addVars_nil]; exact h
+      rw [Ctx.bind_nil, addVars_nil]; exact h
   | (i, x) :: bs, Γ₀, J, hlt, hcp, hfr, hnd => by
       have hi : i < Fs.length := hlt (i, x) (by simp)
       have hF : Fs[i]? = some Fs[i] := List.getElem?_eq_getElem hi
@@ -855,7 +855,7 @@ theorem bindFields_safe (hfs : ValTys P fs Fs) :
           have hne : b.2 ≠ x := fun e => hnd.1 (List.mem_map.2 ⟨b, hb, e⟩)
           simp only [Ctx.set, hne, ite_false]
           exact hfr b (by simp [hb])) hnd.2
-      rw [Ctx.bind_cons hF hnd.1, Inits.addVars_cons] at ih
+      rw [Ctx.bind_cons hF hnd.1, addVars_cons] at ih
       exact ih
 
 theorem closeArm_safe (hH : HSafe P H) :
@@ -905,7 +905,7 @@ theorem openArm_safe (hArm : ArmOk Γ p Fs moves bs) (hfs : ValTys P fs Fs)
     refine (bindFields_safe hfs bs hArm.fields hArm.copies hArm.fresh hArm.distinct).post ?_
     intro _ ρ h
     refine h.weaken fun y _ hy => ?_
-    simpa [Inits.enter, Inits.addVars] using hy
+    simpa [Inits.enter, addVars] using hy
   | true =>
     obtain ⟨hpath, hnd1, htk⟩ := hArm.takes rfl
     have hc : (p.path.isEmpty && takesAll fs bs && decide (bs.map (·.1)).Nodup) = true := by
@@ -918,7 +918,7 @@ theorem openArm_safe (hArm : ArmOk Γ p Fs moves bs) (hfs : ValTys P fs Fs)
     refine h.weaken fun y _ hy => ?_
     simp only [Inits.enter, Bool.true_and, Bool.or_eq_true, Bool.and_eq_true,
       Bool.not_eq_true', beq_eq_false_iff_ne] at hy
-    simp only [Inits.addVars, Inits.set, Bool.or_eq_true]
+    simp only [addVars, Inits.set, Bool.or_eq_true]
     rcases hy with hy | ⟨hy, hne⟩
     · exact Or.inl hy
     · exact Or.inr (by rw [ite_eq_right hne]; exact hy)
