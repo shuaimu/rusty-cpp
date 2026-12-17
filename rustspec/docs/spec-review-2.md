@@ -50,7 +50,7 @@ lake build RustSpec.Impl.Elab RustSpec.Impl.LowerDrops RustSpec.Impl.Flatten
 for f in Screen Rejects Lowering Constructors; do lake env lean docs/spec-review-2/$f.lean; done
 ```
 
-The first three Lean files check silently on `2d6d450b` (every `#guard` holds, every proof
+The first three Lean files check silently on `b21bcf73` (every `#guard` holds, every proof
 goes through, `#print axioms` shows only `propext` and `Classical.choice`).
 `Constructors.lean` prints the rules. `run-levels.sh` prints `DIFF` on a line where the three
 levels disagree; there is none.
