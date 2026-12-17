@@ -497,7 +497,10 @@ class Gen:
         if self.cur_ret == T_UNIT and self.chance(0.7):
             e = None
         else:
+            # no `break` or `continue` in the value: a move made just before
+            # this `return` would then be seen after the loop
             c = self.save_ctl()
+            self.loop_frame = None
             e = self.expr(self.cur_ret, True, 1)
             self.set_ctl(c)
         self.diverge()

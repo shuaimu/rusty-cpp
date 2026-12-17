@@ -6,10 +6,13 @@
 Takes a program from gen.py and applies one mutation. Most mutants are invalid
 Rust (use after move, wrong type, missing `mut`, unknown or duplicate names,
 missing fields, wrong argument count, moving out of a field, a box or `self`,
-...); some stay valid (renaming a variable to `Box` or a struct's name,
-swapping statements that do not interact, a literal written in hex). The check
-in harness.py is one-sided: whatever rustspec accepts, rustc must accept, and
-both must behave the same.
+a missing or duplicate arm, a wrong pattern, `break` outside a loop, a wrong
+return value, use after move in a loop, a recursive enum without `Box`, ...);
+some stay valid (renaming a variable to `Box` or a struct's name, swapping
+statements that do not interact, a literal written in hex), and some are
+valid Rust that milestone 2 leaves out (guards, `|`, labels, `..=`, early exits
+out of operands). The check in harness.py is one-sided: whatever rustspec
+accepts, rustc must accept, and both must behave the same.
 
 Two kinds of mutation:
   * state-aware: gen.py records, between any two statements, the variables
@@ -39,6 +42,7 @@ class Mut:
         self.rng = random.Random(seed * 7919 + 17)
         self.items, self.g = gen.generate(seed + 10_000_000)
         self.structs = {s.name: s for s in self.g.structs}
+        self.enums = {e.name: e for e in self.g.enums}
 
     def pick(self, xs):
         return xs[self.rng.randrange(len(xs))]
@@ -53,6 +57,11 @@ class Mut:
             return N('bool', self.rng.random() < 0.5)
         if k == 'unit':
             return N('unit')
+        if k == 'named' and t[1] in self.enums:
+            en = self.enums[t[1]]
+            ks = en.base_variants() or [0]
+            vn, fts = en.variants[self.pick(ks)]
+            return N('variant', en.name, vn, [self.simple(ft, depth + 1) for ft in fts])
         if k == 'named':
             st = self.structs[t[1]]
             return N('struct', st.name, [[f, self.simple(ft, depth + 1)] for f, ft in st.fields])
@@ -62,6 +71,7 @@ class Mut:
         cands = [('int', 'u8'), ('int', 'i32'), ('int', 'i64'), ('int', 'u64'), T_BOOL, T_UNIT]
         cands += [('named', s) for s in self.structs]
         cands += [('box', ('named', s)) for s in self.structs]
+        cands += [('named', e) for e in self.enums]
         cands = [c for c in cands if c != t]
         return self.pick(cands)
 
@@ -73,7 +83,7 @@ class Mut:
                 out.append((p, t))
             if d == 0:
                 return
-            if t[0] == 'named':
+            if t[0] == 'named' and t[1] in self.structs:
                 for f, ft in self.structs[t[1]].fields:
                     go(N('field', p, f), ft, d - 1)
             elif t[0] == 'box':
@@ -167,7 +177,7 @@ class Mut:
                 paths.append(p)
             if d >= 3:
                 return
-            if t[0] == 'named':
+            if t[0] == 'named' and t[1] in self.structs:
                 for f, ft in self.structs[t[1]].fields:
                     go(N('field', p, f), ft, d + 1)
             elif t[0] == 'box':
@@ -220,12 +230,7 @@ class Mut:
         if not fns:
             return None
         it = self.pick(fns)
-        names = set()
-        body = it.a[3] if it.k == 'fn' else it.a[1]
-        for b in rsast.walk_blocks([it]):
-            for st in b.stmts:
-                if st.k == 'let':
-                    names.add(st.a[1])
+        names = set(bound_names(it))
         if it.k == 'fn':
             for _, x, _ in it.a[1]:
                 names.add(x)
@@ -413,6 +418,315 @@ class Mut:
     def m_text_rewrite(self):
         return 'text_rewrite'
 
+    # ---- milestone 2: match, patterns, loops, early exits
+    def exprs(self, *kinds):
+        return [(e, st) for e, st in rsast.walk_exprs(self.items) if e.k in kinds]
+
+    def patterns(self):
+        """Every variant pattern: (holder list, index) so holder[index] is it."""
+        out = []
+        for e, _ in self.exprs('match'):
+            for arm in e.a[1]:
+                out.append((arm, 0))
+        for e, _ in self.exprs('iflet', 'whilelet'):
+            out.append((e.a, 0))
+        return [(h, i) for h, i in out if h[i].k == 'pvariant']
+
+    def m_arm_delete(self):
+        ms = [e for e, _ in self.exprs('match') if len(e.a[1]) > 1]
+        if not ms:
+            return None
+        arms = self.pick(ms).a[1]
+        del arms[self.rng.randrange(len(arms))]
+        return 'missing_arm'
+
+    def m_arm_duplicate(self):
+        ms = [e for e, _ in self.exprs('match')]
+        if not ms:
+            return None
+        arms = self.pick(ms).a[1]
+        i = self.rng.randrange(len(arms))
+        arms.insert(self.rng.randrange(len(arms) + 1), copy.deepcopy(arms[i]))
+        return 'duplicate_arm'
+
+    def m_wild_early(self):
+        ms = [e for e, _ in self.exprs('match') if len(e.a[1]) > 1]
+        if not ms:
+            return None
+        arms = self.pick(ms).a[1]
+        wild = [i for i, a in enumerate(arms) if a[0].k == 'pwild']
+        if wild:
+            arm = arms.pop(wild[0])
+            arms.insert(self.rng.randrange(len(arms)), arm)
+            return 'wildcard_before_arms'
+        i = self.rng.randrange(len(arms) - 1)
+        arms[i][0] = N('pwild')
+        return 'wildcard_replaces_arm'
+
+    def m_arm_order(self):
+        ms = [e for e, _ in self.exprs('match') if len(e.a[1]) > 1]
+        if not ms:
+            return None
+        arms = self.pick(ms).a[1]
+        self.rng.shuffle(arms)
+        return 'shuffle_arms'
+
+    def m_pattern_arity(self):
+        ps = self.patterns()
+        if not ps:
+            return None
+        h, i = self.pick(ps)
+        bs = h[i].a[2]
+        if bs and self.rng.random() < 0.5:
+            del bs[self.rng.randrange(len(bs))]
+        else:
+            bs.insert(self.rng.randrange(len(bs) + 1), (False, None if self.rng.random() < 0.5 else 'zz'))
+        return 'pattern_arity'
+
+    def m_pattern_names(self):
+        ps = [(h, i) for h, i in self.patterns() if sum(1 for _, x in h[i].a[2] if x) >= 1]
+        if not ps:
+            return None
+        h, i = self.pick(ps)
+        bs = h[i].a[2]
+        named = [j for j, (_, x) in enumerate(bs) if x]
+        if len(named) >= 2 and self.rng.random() < 0.6:
+            j, k = self.rng.sample(named, 2)
+            bs[k] = (bs[k][0], bs[j][1])
+            return 'pattern_duplicate_name'
+        j = self.pick(named)
+        bs[j] = (bs[j][0], self.pick(['self', 'Some', 'None', 'Ok', 'Err', 'Box', 'main', 'drop']))
+        return 'pattern_reserved_name'
+
+    def m_pattern_binding(self):
+        """Bind a field that was `_`, or leave out one that was bound: a move
+        may now leave part of the value behind, or happen in another arm."""
+        ps = self.patterns()
+        if not ps:
+            return None
+        h, i = self.pick(ps)
+        bs = h[i].a[2]
+        if not bs:
+            return None
+        j = self.rng.randrange(len(bs))
+        m, x = bs[j]
+        if x is None:
+            bs[j] = (self.rng.random() < 0.3, 'zz')
+            return 'pattern_binds_field'
+        bs[j] = (False, None)
+        return 'pattern_drops_field'
+
+    def m_pattern_mut(self):
+        ps = [(h, i) for h, i in self.patterns() if any(x for _, x in h[i].a[2])]
+        if not ps:
+            return None
+        h, i = self.pick(ps)
+        bs = h[i].a[2]
+        j = self.pick([j for j, (_, x) in enumerate(bs) if x])
+        bs[j] = (not bs[j][0], bs[j][1])
+        return 'pattern_mut'
+
+    def m_pattern_enum(self):
+        ps = self.patterns()
+        if not ps or len(self.enums) < 2:
+            return None
+        h, i = self.pick(ps)
+        p = h[i]
+        others = [e for e in self.enums.values() if e.name != p.a[0]]
+        same = [e for e in others if any(vn == p.a[1] for vn, _ in e.variants)]
+        en = self.pick(same or others)
+        h[i] = N('pvariant', en.name, p.a[1] if same else self.pick(en.variants)[0], p.a[2])
+        return 'pattern_other_enum'
+
+    def m_int_pattern(self):
+        ps = [arm for e, _ in self.exprs('match') for arm in e.a[1] if arm[0].k == 'pint']
+        if not ps:
+            return None
+        arm = self.pick(ps)
+        c = self.rng.randint(0, 2)
+        if c == 0:
+            arm[0] = N('pint', False, self.pick([256, 300, 2**31, 2**32, 2**63, 2**64]))
+            return 'int_pattern_out_of_range'
+        if c == 1:
+            arm[0] = N('pint', True, self.rng.randint(1, 5))
+            return 'int_pattern_negative'
+        en = self.pick(list(self.enums.values())) if self.enums else None
+        if en is None:
+            return None
+        vn, fts = en.variants[0]
+        arm[0] = N('pvariant', en.name, vn, [(False, None)] * len(fts))
+        return 'variant_pattern_on_integer'
+
+    def m_variant_lit(self):
+        vs = [e for e, _ in self.exprs('variant')]
+        if not vs:
+            return None
+        e = self.pick(vs)
+        c = self.rng.randint(0, 2)
+        if c == 0:
+            if e.a[2] and self.rng.random() < 0.6:
+                del e.a[2][self.rng.randrange(len(e.a[2]))]
+            else:
+                e.a[2].append(N('int', False, 1, None))
+            return 'variant_arg_count'
+        if c == 1 and len(self.enums) > 1:
+            others = [x for x in self.enums.values() if x.name != e.a[0]]
+            en = self.pick(others)
+            e.a[0] = en.name
+            return 'variant_of_other_enum'
+        e.a[1] = self.pick(['Zz', 'Some', 'None'])
+        return 'unknown_variant'
+
+    def m_recursive_enum(self):
+        rec = [it for it in self.items if it.k == 'enumdef'
+               and any(any(t == ('box', ('named', it.a[0])) for t in ts) for _, ts in it.a[1])]
+        if rec and self.rng.random() < 0.7:
+            it = self.pick(rec)
+            vs = [(i, j) for i, (_, ts) in enumerate(it.a[1]) for j, t in enumerate(ts)
+                  if t == ('box', ('named', it.a[0]))]
+            i, j = self.pick(vs)
+            it.a[1][i][1][j] = ('named', it.a[0])
+            return 'recursive_enum_without_box'
+        es = [it for it in self.items if it.k == 'enumdef']
+        if not es:
+            return None
+        it = self.pick(es)
+        vn, ts = self.pick(it.a[1])
+        ts.append(('named', it.a[0]) if self.rng.random() < 0.5 else ('box', ('named', it.a[0])))
+        return 'variant_field_of_own_type'
+
+    def m_exit_outside_loop(self):
+        hs = [h for h in self.g.holes if not h.in_loop]
+        if not hs:
+            return None
+        h = self.pick(hs)
+        k = self.pick(['break', 'continue'])
+        self.insert(h, N('expr', N(k), True))
+        return k + '_outside_loop'
+
+    def m_exit_in_condition(self):
+        ws = [e for e, _ in self.exprs('while', 'whilelet')]
+        if not ws:
+            return None
+        e = self.pick(ws)
+        i = 0 if e.k == 'while' else 1
+        k = self.pick(['break', 'continue'])
+        e.a[i] = N('block', Block([N('expr', N(k), True)], e.a[i]))
+        return k + '_in_while_condition'
+
+    def m_exit_in_operand(self):
+        """Valid Rust that milestone 2 leaves out: an early exit inside an
+        operand, an argument or a field initializer."""
+        cands = []
+        for e, _ in rsast.walk_exprs(self.items):
+            if e.k == 'bin':
+                cands += [(e.a, 1), (e.a, 2)]
+            elif e.k in ('call', 'variant'):
+                lst = e.a[1] if e.k == 'call' else e.a[2]
+                cands += [(lst, j) for j in range(len(lst))]
+            elif e.k == 'struct':
+                cands += [(fe, 1) for fe in e.a[1]]
+        if not cands:
+            return None
+        c, key = self.pick(cands)
+        # `return` with no value is right only in a function returning (), and
+        # `break` only in a loop: wrong ones are rejected by rustc too
+        k = self.pick(['break', 'continue', 'return'])
+        c[key] = N('block', Block([N('expr', N(k) if k != 'return' else N('return', None), True)], c[key]))
+        return 'exit_in_operand'
+
+    def m_return_value(self):
+        hs = [h for h in self.g.holes if h.ret is not None]
+        if not hs:
+            return None
+        h = self.pick(hs)
+        c = self.rng.randint(0, 2)
+        if c == 0 and h.ret != T_UNIT:
+            self.insert(h, N('expr', N('return', None), True))
+            return 'return_without_value'
+        if c == 1:
+            self.insert(h, N('expr', N('return', self.simple(self.other_type(h.ret))), True))
+            return 'return_wrong_type'
+        self.insert(h, N('expr', N('return', self.simple(h.ret)), True))
+        return 'early_return'
+
+    def m_remove_tail(self):
+        fns = [it for it in self.items if it.k == 'fn' and it.a[3].tail is not None]
+        if not fns:
+            return None
+        it = self.pick(fns)
+        it.a[3].tail = None
+        return 'missing_return_value'
+
+    def m_dead_code(self):
+        hs = [h for h in self.g.holes if h.dead]
+        if not hs:
+            return None
+        h = self.pick(hs)
+        c = self.rng.randint(0, 2)
+        if c == 0:
+            self.insert(h, N('let', False, 'zz', T_BOOL, N('int', False, 1, None)))
+            return 'type_error_in_dead_code'
+        movable = [v for v in h.vars if not is_copy(v[1]) and not v[4]]
+        if c == 1 and movable:
+            name = self.pick(movable)[0]
+            self.insert(h, N('let', False, 'zz', None, N('place', N('var', name))))
+            self.insert(h, N('let', False, 'zy', None, N('place', N('var', name))))
+            return 'moves_in_dead_code'
+        self.insert(h, N('expr', N('print', N('place', N('var', 'undefined_zz'))), True))
+        return 'unknown_name_in_dead_code'
+
+    def m_move_in_loop(self):
+        hs = [(h, v) for h in self.g.holes if h.in_loop for v in h.vars
+              if v[0] in h.loop_vars and v[3] and not is_copy(v[1]) and not v[4]]
+        if not hs:
+            return None
+        h, v = self.pick(hs)
+        self.insert(h, N('let', False, 'zz', None, N('place', N('var', v[0]))))
+        return 'move_in_loop'
+
+    def m_op_assign(self):
+        ops = [e for e, _ in self.exprs('opassign')]
+        if not ops:
+            return None
+        e = self.pick(ops)
+        c = self.rng.randint(0, 2)
+        if c == 0:
+            e.a[2] = self.simple(self.other_type(('int', 'i32')))
+            return 'op_assign_type'
+        if c == 1:
+            e.a[0] = self.pick(['+', '-', '*', '/', '%'])
+            return 'op_assign_operator'
+        e.a[2] = N('int', False, 0, None)
+        return 'op_assign_zero'
+
+    def m_for_bounds(self):
+        fs = [e for e, _ in self.exprs('for')]
+        if not fs:
+            return None
+        e = self.pick(fs)
+        i = self.pick([2, 3])
+        e.a[i] = N('int', False, self.rng.randint(0, 3), self.pick(['u8', 'i32', 'i64', 'u64']))
+        return 'for_bound_type'
+
+    def m_loop_var_mut(self):
+        fs = [e for e, _ in self.exprs('for') if e.a[1] is not None]
+        if not fs:
+            return None
+        e = self.pick(fs)
+        e.a[0] = not e.a[0]
+        return 'for_variable_mut'
+
+    def m_deref_move(self):
+        """`*x` for a variable that is not a box, or `x` for `*x`."""
+        ps = [(e, st) for e, st in rsast.walk_exprs(self.items)
+              if e.k == 'place' and e.a[0].k == 'var']
+        if not ps:
+            return None
+        e, _ = self.pick(ps)
+        e.a[0] = N('deref', e.a[0])
+        return 'deref_variable'
+
     KINDS = [
         (6, 'm_use_after_move'), (4, 'm_missing_mut'), (2, 'm_assign_moved_field'), (4, 'm_wrong_type'),
         (1.5, 'm_unknown_name'), (3, 'm_move_out_of_field'), (2, 'm_move_self'), (1.5, 'm_shadow_fn'),
@@ -421,6 +735,12 @@ class Mut:
         (2, 'm_literal_suffix'), (2, 'm_swap_comparison'), (1, 'm_remove_else'), (1.5, 'm_semicolon'),
         (2, 'm_operator'), (1, 'm_return_type'), (1, 'm_recursive_struct'), (1.5, 'm_deref_change'),
         (1.5, 'm_text_rewrite'),
+        (1.5, 'm_arm_delete'), (1.5, 'm_arm_duplicate'), (1, 'm_wild_early'), (1, 'm_arm_order'),
+        (1.5, 'm_pattern_arity'), (1, 'm_pattern_names'), (2, 'm_pattern_binding'), (1, 'm_pattern_mut'),
+        (1, 'm_pattern_enum'), (1, 'm_int_pattern'), (1.5, 'm_variant_lit'), (1, 'm_recursive_enum'),
+        (1, 'm_exit_outside_loop'), (1, 'm_exit_in_condition'), (1, 'm_exit_in_operand'),
+        (1.5, 'm_return_value'), (1, 'm_remove_tail'), (1.5, 'm_dead_code'), (3, 'm_move_in_loop'),
+        (1, 'm_op_assign'), (1, 'm_for_bounds'), (0.5, 'm_loop_var_mut'), (1, 'm_deref_move'),
     ]
 
     def run(self):
@@ -441,7 +761,47 @@ class Mut:
 
 
 def text_rewrite(src, rng):
-    """Valid-Rust spellings that the subset may or may not accept."""
+    """Valid-Rust spellings that the subset may or may not accept, and
+    spellings of what milestone 2 leaves out."""
+    c = rng.randint(0, 10)
+    if c == 5:
+        m = re.search(r'(for (?:mut )?\w+ in [^{\n]*?)\.\.', src)
+        if m:
+            return src[:m.end()] + '=' + src[m.end():], 'inclusive_range'
+    if c == 6:
+        m = re.search(r'\bloop \{', src)
+        if m:
+            src = src[:m.start()] + "'a: " + src[m.start():]
+            k = src.find('break;', m.end())
+            if k >= 0 and rng.random() < 0.7:
+                src = src[:k] + "break 'a;" + src[k + len('break;'):]
+            return src, 'loop_label'
+    if c == 7:
+        arms = list(re.finditer(r'(\n\s+)([A-Z]\w*::\w+(?:\([^()]*\))?|_|-?\d+) =>', src))
+        if arms:
+            m = rng.choice(arms)
+            k = rng.randint(0, 2)
+            if k == 0:
+                new = '%s%s if true =>' % (m.group(1), m.group(2))
+                return src[:m.start()] + new + src[m.end():], 'match_guard'
+            if k == 1:
+                new = '%s%s | %s =>' % (m.group(1), m.group(2), m.group(2))
+                return src[:m.start()] + new + src[m.end():], 'or_pattern'
+            new = '%szq @ %s =>' % (m.group(1), m.group(2))
+            return src[:m.start()] + new + src[m.end():], 'at_pattern'
+    if c == 8:
+        uses = list(re.finditer(r'\b([A-Z]\w*)::([A-Z]\w*)\b(?![(:])', src))
+        if uses:
+            m = rng.choice(uses)
+            return src[:m.end()] + '()' + src[m.end():], 'unit_variant_with_parens'
+    if c == 9:
+        m = re.search(r'\n(\s+)([A-Z]\w*),\n', src)
+        if m:
+            return src[:m.start()] + '\n%s%s(),\n' % (m.group(1), m.group(2)) + src[m.end():], 'empty_tuple_variant'
+    if c == 10:
+        m = re.search(r'\bif let ([^=]*) = ', src)
+        if m:
+            return src[:m.start()] + 'if let _ = ' + src[m.end():], 'if_let_underscore'
     c = rng.randint(0, 4)
     lits = [m for m in re.finditer(r'(?<![\w.])(\d+)(u8|i32|i64|u64)?(?![\w.])', src)]
     if c == 0 and lits:
@@ -464,7 +824,26 @@ def text_rewrite(src, rng):
     return src, 'none'
 
 
+def bound_names(item):
+    """Every name a function or Drop impl binds: parameters, lets, pattern
+    variables, loop variables."""
+    out = []
+    if item.k == 'fn':
+        out += [x for _, x, _ in item.a[1]]
+    for b in rsast.walk_blocks([item]):
+        out += [st.a[1] for st in b.stmts if st.k == 'let']
+    for e, _ in rsast.walk_exprs([item]):
+        if e.k == 'match':
+            out += [x for arm in e.a[1] if arm[0].k == 'pvariant' for _, x in arm[0].a[2] if x]
+        elif e.k in ('iflet', 'whilelet') and e.a[0].k == 'pvariant':
+            out += [x for _, x in e.a[0].a[2] if x]
+        elif e.k == 'for' and e.a[1] is not None:
+            out.append(e.a[1])
+    return out
+
+
 def rename_var(item, old, new):
+    """Rename every binding of `old` in item, and every use."""
     def pl(p):
         if p.k == 'var':
             if p.a[0] == old:
@@ -472,48 +851,30 @@ def rename_var(item, old, new):
         else:
             pl(p.a[0])
 
-    def ex(e):
-        if e is None:
-            return
-        k, a = e.k, e.a
-        if k == 'place':
-            pl(a[0])
-        elif k == 'un':
-            ex(a[1])
-        elif k == 'bin':
-            ex(a[1]); ex(a[2])
-        elif k == 'struct':
-            for _, x in a[1]:
-                ex(x)
-        elif k in ('box', 'print'):
-            ex(a[0])
-        elif k == 'call':
-            for x in a[1]:
-                ex(x)
-        elif k == 'assign':
-            pl(a[0]); ex(a[1])
-        elif k == 'block':
-            bl(a[0])
-        elif k == 'if':
-            ex(a[0]); bl(a[1])
-            if a[2] is not None:
-                bl(a[2])
-
-    def bl(b):
-        for st in b.stmts:
-            if st.k == 'let':
-                if st.a[1] == old:
-                    st.a[1] = new
-                ex(st.a[3])
-            else:
-                ex(st.a[0])
-        ex(b.tail)
+    def pat(p):
+        if p.k == 'pvariant':
+            p.a[2] = [(m, new if x == old else x) for m, x in p.a[2]]
 
     if item.k == 'fn':
         item.a[1] = [(m, new if x == old else x, t) for m, x, t in item.a[1]]
-        bl(item.a[3])
-    else:
-        bl(item.a[1])
+    for b in rsast.walk_blocks([item]):
+        for st in b.stmts:
+            if st.k == 'let' and st.a[1] == old:
+                st.a[1] = new
+    for e, _ in rsast.walk_exprs([item]):
+        if e.k == 'place':
+            pl(e.a[0])
+        elif e.k == 'assign':
+            pl(e.a[0])
+        elif e.k == 'opassign':
+            pl(e.a[1])
+        elif e.k == 'match':
+            for arm in e.a[1]:
+                pat(arm[0])
+        elif e.k in ('iflet', 'whilelet'):
+            pat(e.a[0])
+        elif e.k == 'for' and e.a[1] == old:
+            e.a[1] = new
 
 
 def mutant(seed):
