@@ -1324,7 +1324,7 @@ private def structS : List SItem :=
    .l false "t" none (.structLit "S" (.cons "e" (vr "E" "B" [D (n 2)]) (.cons "k" (n 3) .nil))),
    .ns (mtch (fx "t" "e") [(pv "E" "A" [some "n"], pr (x "n")), (.wild, pr (fx "t" "k"))]),
    .s (pr (n 9))]]) = done [5, 3, 9, 2]
-/- Moving out of a field is rejected (rustc accepts this partial move):
+/- Moving out of a field is rejected (rustc accepts it and moves the one field out):
     match t.e { E::B(d) => println!("{}", 1), _ => {} } -/
 #guard run (structD ++ structS ++ [main
   [.l false "t" none (.structLit "S" (.cons "e" (vr "E" "B" [D (n 2)]) (.cons "k" (n 3) .nil))),
