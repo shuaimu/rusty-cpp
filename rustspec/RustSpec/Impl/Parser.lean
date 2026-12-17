@@ -45,6 +45,8 @@ never a different tree, for everything else. The places where this matters:
   token), so it is here too.
 * `E::B()`, as a declaration, expression or pattern, is an error: the tree cannot
   tell it from `E::B`.
+* `impl Drop for E` where the program declares an enum `E` is an error (out of the
+  subset; the parser sees it, so it says so).
 
 `partial` is allowed in this file (see docs/worker-guide.md).
 -/
@@ -948,9 +950,16 @@ partial def parseParams (acc : Array SParam) : P (List SParam) := do
   expectSym ")"
   return acc.toList
 
-partial def parseItems (acc : Array SItem) : P (List SItem) := do
+/-- The items, and the name of each `impl Drop for` with its token: an enum
+declared anywhere in the program cannot have one. -/
+partial def parseItems (acc : Array SItem) (drops : Array (String × Token) := #[]) :
+    P (List SItem) := do
   match ← peekTok with
-  | .eof => return acc.toList
+  | .eof =>
+    for (n, t) in drops do
+      if acc.any (fun | .enum e _ => e == n | _ => false) then
+        failAt t s!"`impl Drop` for an enum is not supported (`{n}` is an enum)"
+    return acc.toList
   | .kw "struct" =>
     advance
     let name ← ident "a struct name"
@@ -961,7 +970,7 @@ partial def parseItems (acc : Array SItem) : P (List SItem) := do
     | _ => pure ()
     expectSym "{"
     let fields ← parseFieldDecls #[]
-    parseItems (acc.push (.struct name fields))
+    parseItems (acc.push (.struct name fields)) drops
   | .kw "enum" =>
     advance
     let name ← ident "an enum name"
@@ -971,13 +980,14 @@ partial def parseItems (acc : Array SItem) : P (List SItem) := do
     | _ => pure ()
     expectSym "{"
     let variants ← parseVariants #[]
-    parseItems (acc.push (.enum name variants))
+    parseItems (acc.push (.enum name variants)) drops
   | .kw "impl" =>
     advance
     if ← isSym "<" then fail "generics are not supported"
     unless (← peekTok) == .ident "Drop" do fail "only `impl Drop for S { .. }` is supported"
     advance
     expectKw "for"
+    let nameTok ← cur
     let name ← ident "a struct name"
     if ← isSym "<" then fail "generics are not supported"
     expectSym "{"
@@ -995,7 +1005,7 @@ partial def parseItems (acc : Array SItem) : P (List SItem) := do
     let body ← parseBlock { inDrop := true }
     unless ← isSym "}" do fail "an `impl Drop` contains only `fn drop`"
     advance
-    parseItems (acc.push (.dropImpl name body))
+    parseItems (acc.push (.dropImpl name body)) (drops.push (name, nameTok))
   | .kw "fn" =>
     advance
     let name ← ident "a function name"
@@ -1005,7 +1015,7 @@ partial def parseItems (acc : Array SItem) : P (List SItem) := do
     let ret ← if ← isSym "->" then do advance; parseType else pure .unit
     if ← isKw "where" then fail "`where` is not supported"
     let body ← parseBlock {}
-    parseItems (acc.push (.fn name params ret body))
+    parseItems (acc.push (.fn name params ret body)) drops
   | .sym "#" => fail "attributes (such as `#[derive(..)]`) are not supported"
   | .kw "use" => fail "`use` is not supported"
   | t => fail s!"expected `fn`, `struct`, `enum` or `impl Drop for`, found {describe t}"
