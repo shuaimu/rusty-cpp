@@ -55,7 +55,7 @@ def idf : FnDef := ⟨[tS], tS, .move 0⟩
 def id2 : FnDef := ⟨[tS], tS, .seq (.assign (v 0) (sS 70)) (.move 0)⟩
 
 def prog (main : Expr) : Program :=
-  ⟨structs, [⟨[], .unit, main⟩, consume, recf, gf, hf, mkbox, idf, id2], 0⟩
+  ⟨structs, [], [⟨[], .unit, main⟩, consume, recf, gf, hf, mkbox, idf, id2], 0⟩
 
 -- 1. conditional move
 def p1 (c : Bool) : Program := prog <|
@@ -144,6 +144,7 @@ def check : IO Unit := do
       else if c == .stuck then line := line ++ s!" [stuck@{n}]"
     IO.println line
   IO.println s!"mismatches: {bad}"
+  if bad > 0 then throw (IO.userError s!"{bad} mismatches")
 
 end T
 
