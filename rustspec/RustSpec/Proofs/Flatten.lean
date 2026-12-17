@@ -49,13 +49,6 @@ theorem bind_apply (m : M σ α) (f : α → M σ β) (s : σ) (tr : Trace) :
 @[simp] theorem put_apply (s s' : σ) (tr : Trace) :
     (M.put s' : M σ Unit) s tr = .ok ((), s') tr := rfl
 @[simp] theorem stuck_apply (s : σ) (tr : Trace) : (M.stuck : M σ α) s tr = .stuck := rfl
-@[simp] theorem panic_apply (s : σ) (tr : Trace) : (M.panic : M σ α) s tr = .panic tr := rfl
-@[simp] theorem timeout_apply (s : σ) (tr : Trace) :
-    (M.timeout : M σ α) s tr = .timeout tr := rfl
-@[simp] theorem exit_apply (x : Exit) (s : σ) (tr : Trace) :
-    (M.exit x : M σ α) s tr = .exit x s tr := rfl
-@[simp] theorem emit_apply (e : Event) (s : σ) (tr : Trace) :
-    (M.emit e : M σ Unit) s tr = .ok ((), s) (e :: tr) := rfl
 
 theorem lift_apply (f : Trace → Res α) (s : σ) (tr : Trace) :
     (M.lift f : M σ α) s tr = match f tr with
