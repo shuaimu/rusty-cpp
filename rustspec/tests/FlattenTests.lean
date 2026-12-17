@@ -234,6 +234,8 @@ def handwritten : List (String × Program × String) := [
   ("a flag set in a loop, dropped after it", prog [fd 0 (.letE 0 (s0 (i32 1)) (seqs [.setFlag 0 true,
       countLoop 1 3 (.ite (.bin .eq (cp 1) (i32 2)) (seqs [.drop (pl 0), .setFlag 0 false]) .unit),
       .print (i32 7), .ifFlag 0 (.drop (pl 0))]))], "done[1, 7]"),
+  ("an arm variable that its body does not use, in the highest slot", prog [fd 0 (.letE 0 (eB (i32 2))
+      (.matchE (pl 0) (arms [(1, false, [(0, 1)], .drop (pl 0))] none)))], "done[]"),
   ("a store into a slot the loop moved, each round", prog [fd 0 (.letE 0 (s0 (i32 0)) (seqs [
       countLoop 1 3 (seqs [.discard (.move 0), .store (pl 0) (s0 (cp 1))]), .drop (pl 0)]))],
     "done[0, 1, 2, 3]")
