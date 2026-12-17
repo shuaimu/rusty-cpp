@@ -8,8 +8,8 @@ same trace of printed events, and the same fuel discipline.
 
 **Fuel** makes every run finish, so that a program that never ends still has a
 meaning. It limits how deeply calls and drops *nest*, not how many there are: a
-hundred calls in a row need no more fuel than one. A program that recurses forever
-runs out at every fuel; any other program finishes at some fuel. A loop may go around
+hundred calls in a row need no more fuel than one. A program that recurses
+or loops forever runs out at every fuel; any other program finishes at some fuel. A loop may go around
 at most as many times as there is fuel where it runs. All languages use fuel at the same
 points, which is what lets the correctness theorems say "same
 fuel, same observation".

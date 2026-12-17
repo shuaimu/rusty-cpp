@@ -37,7 +37,8 @@ inductive Expr
   | assign (p : Place) (e : Expr)       -- `p = e`
   | print (e : Expr)
   | matchE (p : Place) (arms : Arms)    -- `p` holds an enum
-  | loop (breaks : Bool) (body : Expr)  -- `breaks`: the body contains a `break` for it
+  | loop (breaks : Bool) (body : Expr)  -- `breaks`: the body contains a `break` for it.
+                                        -- Only the typing rules look at it.
   | brk | cont
   | ret (e : Expr)
   | coerce (ty : Ty) (e : Expr)         -- `e` never finishes, but stands for a `ty`

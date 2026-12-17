@@ -6,7 +6,8 @@ Run: `lake build RustSpec.Impl.LowerDrops && lake env lean tests/LowerDropsTests
 Any mismatch makes an `#eval` throw, so the command exits with a non-zero status.
 
 Part 1 (`T`): the programs of milestone 1. Part 2 (`T2`): hand-written programs with
-enums, `match`, loops and early exits out of nested scopes. Part 3 (`R`): random programs.
+enums, `match`, loops and early exits out of nested scopes. Part 3 (`R`): random programs;
+`R.big` is a larger run of them (see there).
 -/
 open RustSpec
 
@@ -413,6 +414,14 @@ def t21 : Program := prog <|
       (.wild brkE))),
     .print (i 5)])
 
+/-- Exits through `!` and `-`, which do not stop them. -/
+def t22 (c : Bool) : Program := prog <|
+  .letE 0 tS (sS 1) (seqs [
+    .letE 1 iT (i 0) (.loop true (seqs [incr 1,
+      .letE 2 tS (mkE 0 (add (i 10) (cp 1)))
+        (ifE (.un .not (.ite (eqE (cp 1) (i 1)) (.coerce .bool .cont) (eqE (cp 1) (i 2)))) brkE)])),
+    .letE 1 iT (.un .neg (.ite (.bool c) (.coerce iT (.ret .unit)) (i 1))) (.print (cp 1))])
+
 def progs : List (String × Program) :=
   [("t1_2", t1 2), ("t1_3", t1 3), ("t1_9", t1 9), ("t2", t2), ("t3t", t3 true), ("t3f", t3 false),
    ("t4_1", t4 1), ("t4_0", t4 0), ("t5_0", t5 0), ("t5_1", t5 1), ("t5_3", t5 3), ("t5_5", t5 5),
@@ -424,7 +433,8 @@ def progs : List (String × Program) :=
    ("t12_7", t12 7), ("t12_8", t12 8), ("t12b", t12b), ("t12c_14", t12c 14), ("t12c_8", t12c 8), ("t13_7", t13 7), ("t13_8", t13 8),
    ("t14", t14), ("t15", t15), ("t16", t16), ("t17", t17), ("t18", t18), ("t19", t19),
    ("t20a", t20 (.mkEnum 0 0 (a1 (sS 2)))), ("t20b", t20 (.mkEnum 0 0 (a1 (sS 5)))),
-   ("t20c", t20 (.mkEnum 0 1 (a1 (i 3)))), ("t20d", t20 (.mkEnum 0 2 .nil)), ("t21", t21)]
+   ("t20c", t20 (.mkEnum 0 1 (a1 (i 3)))), ("t20d", t20 (.mkEnum 0 2 .nil)), ("t21", t21),
+   ("t22t", t22 true), ("t22f", t22 false)]
 
 def check : IO Unit := do
   let mut bad := 0
@@ -591,7 +601,8 @@ partial def genInt (c : Ctx) : G Expr := do
   | 8 => if boxes.isEmpty then pure (i 3) else pure (.copy ⟨← pick boxes, [.deref, .field 0]⟩)
   | 9 => if ns.isEmpty then pure (i 4) else
       pure (.copy ⟨← pick ns, ← pick [[.field 0, .field 0], [.field 1, .deref, .field 0]]⟩)
-  | 10 | 11 => pure (.bin (← pickOp [.add, .sub, .mul]) (← genInt c) (i ((← nat 3) + 1)))
+  | 10 => pure (.bin (← pickOp [.add, .sub, .mul]) (← genInt c) (i ((← nat 3) + 1)))
+  | 11 => pure (.un .neg (← genInt c))
   | _ => if ← chance 4 then pure (add (i 2147483647) (← genInt c))
          else pure (.bin .rem (← genInt c) (i 3))
 
@@ -599,13 +610,17 @@ partial def genCond (c : Ctx) : G Expr := do
   if !c.counters.isEmpty && (← chance 50) then
     pure (.bin (← pickOp [.lt, .le, .eq, .ne, .gt, .ge]) (cp (← pick c.counters)) (i ((← nat 3) + 1)))
   else if ← chance 15 then pure (.bool (← chance 50))
+  else if ← chance 10 then pure (.un .not (← genCond c))
   else pure (.bin (← pickOp [.lt, .le, .eq, .ne, .gt, .ge]) (.bin .rem (← genInt c) (i 3)) (i (← nat 3)))
 
 mutual
 /-- `return` with a value of the function's result type. -/
 partial def genRet (c : Ctx) : G Expr := do
   match c.ret with
-  | none => pure (.ret .unit)
+  | none =>
+    -- ill-typed: a value that needs dropping where `()` is expected
+    if (← get).ill > 0 && (← chance (← get).ill) then pure (.ret (sS (← freshId)))
+    else pure (.ret .unit)
   | some k => do
     let (e, _) ← genVal c k
     pure (.ret e)
@@ -783,7 +798,8 @@ partial def genStmt (c : Ctx) : G (Expr × Option (List Nat)) := do
   let r ← rand 100
   if r < 8 then do
     if c.canExit && (← chance 10) then
-      pure (.print (.ite (← genCond c) (.coerce iT (← genExit c)) (← genInt c)), some c.live)
+      let e := Expr.ite (← genCond c) (.coerce iT (← genExit c)) (← genInt c)
+      pure (.print (if ← chance 50 then .un .neg e else e), some c.live)
     else pure (.print (← genInt c), some c.live)
   else if r < 16 then do
     let (e, l) ← genVal c (← pick c.kinds)
@@ -800,8 +816,9 @@ partial def genStmt (c : Ctx) : G (Expr × Option (List Nat)) := do
     pure (.assign (v x) e, some (x :: l.erase x))
   else if r < 36 then genPathAssign c
   else if r < 48 then do
-    let cond ← if c.canExit && (← chance 8) then
-        pure (.ite (← genCond c) (.coerce .bool (← genExit c)) (← genCond c))
+    let cond ← if c.canExit && (← chance 8) then do
+        let e := Expr.ite (← genCond c) (.coerce .bool (← genExit c)) (← genCond c)
+        pure (if ← chance 50 then .un .not e else e)
       else genCond c
     let (t, lt) ← genBlock c none
     let (e, le) ← genBlock c none
@@ -972,6 +989,18 @@ def report (name : String) (st : Stats) : IO Unit := do
     {st.exitSensitive} programs notice missing exit drops; mismatches: {st.bad}"
 
 end R
+
+/-- The large run (8,000 programs, about 5 minutes), not run by default:
+`(cat tests/LowerDropsTests.lean; echo '#eval R.big') > $TMPDIR/big.lean && lake env lean $TMPDIR/big.lean` -/
+def R.big : IO Unit := do
+  let a ← R.run ((List.range 5000).map (· + 7000000)) 0
+  R.report "random, well-scoped (seeds 7000000..7004999)" a
+  let b ← R.run ((List.range 2000).map (· + 9000000)) 5
+  R.report "random, 5% ill-typed (seeds 9000000..9001999)" b
+  let c ← R.run ((List.range 1000).map (· + 11000000)) 25
+  R.report "random, 25% ill-typed (seeds 11000000..11000999)" c
+  let bad := a.bad + b.bad + c.bad
+  if bad > 0 then throw (IO.userError s!"{bad} mismatches")
 
 /- Fails on a mismatch, and also when the random programs stop testing much: when more than
 a tenth of the well-scoped ones are stuck in Core at fuel 15, or fewer than two fifths would

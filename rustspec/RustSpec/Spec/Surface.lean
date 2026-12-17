@@ -36,8 +36,9 @@ deriving Repr, DecidableEq
 
 /-! Two forms are read by the parser as what they are defined to be in the Rust Reference:
 `if let P = s {t} else {e}` is `match s { P => {t}, _ => {e} }`, and
-`while let P = s {b}` is `loop { match s { P => {b}, _ => break } }`. (A `break` or
-`continue` inside `s` would be an error in Rust; the parser rejects it.) -/
+`while let P = s {b}` is `loop { match s { P => {b}, _ => break } }`. In
+`while let`, a `break` or `continue` inside `s` is an error in Rust, and the parser rejects
+it. In `if let` it is allowed, and leaves the loop around the `if`. -/
 
 mutual
 inductive SExpr

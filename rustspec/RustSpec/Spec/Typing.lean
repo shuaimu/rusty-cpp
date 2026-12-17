@@ -15,6 +15,9 @@ and a loop to leave, and which variables must hold a value when that happens.
 
 An expression that never finishes, like `return`, has type `never`. Nothing runs after it,
 so there every variable counts as holding a value.
+
+What an `Inits` says about `x` means something only while `x` is in scope. After a loop, for
+example, it may say that a variable declared inside the loop holds a value.
 -/
 namespace RustSpec.Core
 open RustSpec
@@ -32,7 +35,8 @@ def Inits.all : Inits := fun _ => true
 /-- Every variable that holds a value by `I` also does by `J`. -/
 def Inits.within (I J : Inits) : Prop := ∀ x, I x = true → J x = true
 
-/-- The early exits that are allowed. -/
+/-- The early exits that are allowed. (`Surface.Ctl` in `Elab.lean` is the simpler version
+without `Inits`.) -/
 structure Ctl where
   /-- The result type of the function, if `return` is allowed. -/
   ret : Option Ty := none
@@ -154,6 +158,8 @@ inductive HasTys (P : Program) : Ctx → Inits → Args → List Ty → Inits �
 arms have the same type. -/
 inductive HasArms (P : Program) :
     Ctl → Ctx → Inits → Place → List (List Ty) → Arms → Ty → Inits → Prop
+  /-- A run gets here only if no arm fits, which `Arms.covers` rules out. So any type and any
+  state will do. -/
   | nil : HasArms P K Γ I p vs .nil T Inits.all
   | wild : HasTy P K Γ I body T I' → HasArms P K Γ I p vs (.wild body) T I'
   | cons : vs[k]? = some Fs → ArmOk Γ p Fs moves bs →

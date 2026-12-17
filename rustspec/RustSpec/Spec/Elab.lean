@@ -173,7 +173,7 @@ def litOk (t : IntTy) (neg : Bool) (n : Nat) : Bool :=
 
 def expBox : Option Ty → Option Ty | some (.box T) => some T | _ => none
 
-/-- Which early exits are allowed. Nothing is allowed in `{}`, which is used for operands,
+/-- Which early exits are allowed, as in `Core.Ctl` but without the `Inits`. Nothing is allowed in `{}`, which is used for operands,
 arguments and field initializers: leaving one of those would have to drop the values that
 are already computed. -/
 structure Ctl where
@@ -208,7 +208,8 @@ def unboxes : Nat → Core.Expr → Core.Expr
 /-- What a `match` looks at: an enum in a place, or an integer. -/
 inductive Scrut
   /-- `owned`: the value is in a hidden variable. In Rust it would be a temporary that
-  lives until the end of the surrounding *statement*. To make that unobservable, every arm
+  lives until the end of the surrounding *statement*, or, for `match *x`, still be in the
+  box. To make that unobservable, every arm
   has to take all fields that are not `Copy`.
   `movable`: the place is a whole variable, so an arm may take it apart. -/
   | enum (eid : Nat) (owned movable : Bool)
@@ -280,7 +281,8 @@ def covers (G : Globals) (sc : Scrut) (arms : List CArm) : Bool :=
       | none => false
     | .int _ => false
 
-/-- The type of a whole `match`. -/
+/-- The type of a whole `match`: that of the first arm whose type is not `never`, or `never`
+if there is none. -/
 def joinArms (arms : List CArm) : Ty := arms.foldr (fun a T => join a.ty T) .never
 
 def enumArms (T : Ty) : List CArm → Option Core.Arms
@@ -383,7 +385,8 @@ inductive ElabE (G : Globals) : Ctl → Locals → Option Ty → SExpr → Core.
       ElabArms G K Δ expected (.enum eid false (p.path.isEmpty && v.name != "self")) [] arms cs →
       covers G (.enum eid false false) cs = true → enumArms (joinArms cs) cs = some ca →
       ElabE G K Δ expected (.matchE (.place sp) arms) (.matchE p ca) (joinArms cs)
-  /-- `match *x` where some arm moves: the content is taken out of the box first. -/
+  /-- `match *x` where some arm moves: the content is taken out of the box first.
+  So `x` is used up in every arm, also in one that does not move. -/
   | matchUnbox : ElabP G Δ sp v p (.enum eid) → p.path ≠ [] →
       ElabE G K Δ none (.place sp) c (.enum eid) →
       ElabArms G K (Δ.push "" (.enum eid) false) expected (.enum eid true true) [] arms cs →
@@ -404,12 +407,13 @@ inductive ElabE (G : Globals) : Ctl → Locals → Option Ty → SExpr → Core.
   /-- A `loop` without a `break` of its own never finishes. -/
   | loop : ElabB G { K with loop := true } Δ false (some .unit) b c T → fit T .unit c = some c' →
       ElabE G K Δ expected (.loop b) (.loop b.breaks c') (if b.breaks then .unit else .never)
-  /-- The condition of a `while` may not contain a `break` or `continue`. -/
+  /-- The condition of a `while` may not contain a `break` or `continue`, but a `return`. -/
   | whileE : ElabE G { K with loop := false } Δ (some .bool) c cc .bool →
       ElabB G { K with loop := true } Δ false (some .unit) b cb T → fit T .unit cb = some cb' →
       ElabE G K Δ expected (.whileE c b) (.loop true (.ite cc cb' (.coerce .unit .brk))) .unit
   /-- Here alone a type may come from the right: in `0..n`, the `0` has the type of `n`. So
-  `n` is elaborated first. It also runs first, which makes no difference for a literal. -/
+  `n` is elaborated first. It also runs first, which makes no difference for a literal. The end is
+  therefore in variable `Δ.length`, and the counter in the one after it. -/
   | forLit : a.isBareInt = true → ElabE G {} Δ none b cb (.int t) →
       ElabE G {} (Δ.push "" (.int t) false) (some (.int t)) a ca (.int t) → (∀ y, x.name = some y → y ∉ notVariables) →
       ElabB G { K with loop := true } (Δ.pushFor x t) false (some .unit) body c T →
@@ -448,6 +452,8 @@ a value then has type `never` instead of `()`. -/
 inductive ElabB (G : Globals) : Ctl → Locals → Bool → Option Ty → SBlock → Core.Expr → Ty → Prop
   | nil : ElabB G K Δ false expected .nil .unit .unit
   | nilDead : ElabB G K Δ true expected .nil unreachable .never
+  /-- The type of the last expression counts also after a statement that never finishes:
+  `{ return; 5 }` has type `i32`. -/
   | tail : ElabE G K Δ expected s c T → ElabB G K Δ dead expected (.tail s) c T
   | stmt : ElabE G K Δ none s c A → ElabB G K Δ (dead || A = .never) expected rest cr T →
       ElabB G K Δ dead expected (.stmt true s rest) (.seq c cr) T
