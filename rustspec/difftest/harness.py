@@ -570,6 +570,19 @@ def main(argv=None):
     return 0 if ok else 1
 
 
+def reject_phases(cs):
+    """How many of the cases rustspec rejected, by the phase its stderr names."""
+    import re
+    n = {}
+    for c in cs:
+        if c.ours and all(o.status == 'reject' for o in c.ours.values()):
+            o = list(c.ours.values())[0]
+            m = re.search(r'rejected by ([A-Za-z]+)', o.err or '')
+            k = m.group(1) if m else '?'
+            n[k] = n.get(k, 0) + 1
+    return ', '.join('%s %d' % kv for kv in sorted(n.items())) or '-'
+
+
 def report(a, done, failed, elapsed, saved):
     by = {}
     for c in done:
@@ -580,7 +593,8 @@ def report(a, done, failed, elapsed, saved):
         cs = by.get(kind, [])
         if cs:
             nf = sum(1 for c in cs if c.fails)
-            print('tests/%-12s %4d cases, %4d pass, %d fail' % (kind, len(cs), len(cs) - nf, nf))
+            print('tests/%-12s %4d cases, %4d pass, %d fail' % (kind, len(cs), len(cs) - nf, nf)
+                  + ('' if kind == 'ok' else '; rejected by %s' % reject_phases(cs)))
     vs = by.get('valid', [])
     if vs:
         rej = [c for c in vs if c.ref is None]
@@ -600,7 +614,7 @@ def report(a, done, failed, elapsed, saved):
                       len(panics), pc(panics), len(condm), pc(condm), len(drops), pc(drops), lines))
             print('             binary overflowed its stack (exit 134 too, never counted as a panic): %d' % len(sov))
             keys = ['shadow', 'reassign_moved', 'reassign_live', 'field_assign', 'deref_assign', 'drop_change',
-                    'recursion', 'moved_out_of_block', 'fields_out_of_order', 'droppable_args', 'div']
+                    'recursion', 'moved_out_of_block', 'fields_out_of_order', 'droppable_args', 'div', 'edge']
             print('             programs with: ' + ', '.join(
                 '%s %d' % (k, sum(1 for c in cmp_ if c.info.get(k))) for k in keys))
         if rej:
@@ -621,6 +635,7 @@ def report(a, done, failed, elapsed, saved):
         print('broken       %4d mutants: rustc rejects %d, rustspec rejects %d, both accept and agree %d, '
               'skipped %d (binary loops or overflows its stack), %d fail' % (
                   len(bs), rustc_rej, we_rej, both, skipped, nf))
+        print('             rustspec rejects them in: %s' % reject_phases(bs))
         kinds = {}
         for c in bs:
             k = c.info.get('mutation', '?')
