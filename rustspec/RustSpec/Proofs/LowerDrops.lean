@@ -456,6 +456,16 @@ theorem Rel.coerce {oC : Out Env Val} {oD : Out Drops.Frame Val}
   | .timeout tr, h => exact h
   | .stuck, _ => trivial
 
+theorem Rel.mono {V W : α → β → Prop} {oC : Out Env α} {oD : Out Drops.Frame β}
+    (h : Rel H self brk ret V oC oD) (hVW : ∀ a b, V a b → W a b) :
+    Rel H self brk ret W oC oD := by
+  match oC, h with
+  | .ok (a, ρ) tr, ⟨b, fr, h1, hv, hr⟩ => exact ⟨b, fr, h1, hVW a b hv, hr⟩
+  | .exit x ρ tr, h => exact h
+  | .panic tr, h => exact h
+  | .timeout tr, h => exact h
+  | .stuck, _ => trivial
+
 theorem Rel.lift {f g : Trace → Res α} (h : f tr ≠ .stuck → g tr = f tr) (hr : FR ρ fr) :
     Rel H self brk ret Eq ((M.lift f : M Env α) ρ tr) ((M.lift g : M Drops.Frame α) fr tr) := by
   rw [lift_app, lift_app]
@@ -980,5 +990,467 @@ theorem rounds_sim {self : Bool} {brk ret : List Nat} {bC : M Env Unit} {bD : M 
       | .panic tr', h2 => simp only [Rel] at h2; subst h2; rfl
       | .timeout tr', h2 => simp only [Rel] at h2; subst h2; rfl
       | .stuck, _ => trivial
+
+
+/-! ## Small facts used by the evaluation lemma -/
+
+theorem seqAll_single (f : Nat → M Env Unit) (x : Nat) : seqAll f [x] = f x := by
+  funext ρ tr
+  rw [seqAll_cons]
+  exact andThen_pure _
+
+/-- `dropIfLive x` gives `()` whenever it finishes, so it is `dropVars [x]`. -/
+theorem eval_dropIfLive (H : Handlers) (x : Nat) (fr : Drops.Frame) (tr : Trace) :
+    Drops.eval H (dropIfLive x) fr tr = Drops.eval H (dropVars [x]) fr tr := by
+  simp only [dropVars, dropIfLive, Drops.eval, bind_app, get_app, andThen_ok, pure_app,
+    andThen_assoc]
+  cases hf : fr.flags x
+  · simp
+  · simp only [ite_true, andThen_assoc, bind_app, pure_app, andThen_ok]
+    generalize Drops.onEnv (Drops.dropAt H ⟨x, []⟩) fr tr = o
+    match o with
+    | .ok ((), s) tr => simp
+    | .exit _ _ _ => simp
+    | .panic _ => simp
+    | .timeout _ => simp
+    | .stuck => simp
+
+theorem eval_setFlags (H : Handlers) : ∀ (xs : List Nat) (e : Drops.Expr) (fr : Drops.Frame)
+    (tr : Trace), Drops.eval H (setFlags xs e) fr tr =
+      Drops.eval H e { fr with flags := fun y => if y ∈ xs then true else fr.flags y } tr
+  | [], e, fr, tr => by simp [setFlags]
+  | x :: xs, e, fr, tr => by
+      simp only [setFlags, Drops.eval, bind_app, setFlag_app, pure_app, andThen_ok,
+        expectUnit_unit]
+      rw [eval_setFlags H xs e]
+      congr 2
+      funext y
+      by_cases h1 : y ∈ xs <;> by_cases h2 : y = x <;> simp [h1, h2]
+
+theorem variantAt_cases (p : Place) (ρ : Env) (tr : Trace) :
+    Core.variantAt p ρ tr = .stuck ∨ ∃ k fs, Core.variantAt p ρ tr = .ok ((k, fs), ρ) tr := by
+  simp only [Core.variantAt, bind_app, get_app, andThen_ok]
+  cases h1 : ρ p.slot with
+  | live v =>
+    dsimp only
+    cases h2 : v.read p.path with
+    | some w =>
+      cases w with
+      | enum _ k fs => right; exact ⟨k, fs, rfl⟩
+      | _ => left; rfl
+    | none => left; rfl
+  | moved => left; rfl
+  | absent => left; rfl
+
+theorem bindFields_cases (moves : Bool) (fs : List Val) : ∀ (bs : Core.Binds) (ρ : Env)
+    (tr : Trace), Core.bindFields Core.declare moves fs bs ρ tr = .stuck ∨
+    ∃ ρ1, Core.bindFields Core.declare moves fs bs ρ tr = .ok ((), ρ1) tr ∧
+      (∀ y, y ∈ bs.map (·.2) → ρ y = .absent ∧ ∃ v, ρ1 y = .live v) ∧
+      (∀ y, y ∉ bs.map (·.2) → ρ1 y = ρ y)
+  | [], ρ, tr => Or.inr ⟨ρ, rfl, by simp, fun _ _ => rfl⟩
+  | (i, x) :: bs, ρ, tr => by
+      simp only [Core.bindFields]
+      cases hi : fs[i]? with
+      | none => left; rfl
+      | some v =>
+        simp only
+        split
+        · simp only [Core.declare, bind_app, get_app, andThen_ok]
+          cases hx : ρ x with
+          | absent =>
+            simp only [put_app, andThen_ok]
+            rcases bindFields_cases moves fs bs (ρ.set x (.live v)) tr with h | ⟨ρ1, h1, h2, h3⟩
+            · left; exact h
+            · right
+              have hxbs : x ∉ bs.map (·.2) := fun hm => by
+                have := (h2 x hm).1; rw [Env.set_eq] at this; cases this
+              refine ⟨ρ1, h1, fun y hy => ?_, fun y hy => ?_⟩
+              · simp only [List.map_cons, List.mem_cons] at hy
+                rcases hy with rfl | hy
+                · exact ⟨hx, v, by rw [h3 _ hxbs, Env.set_eq]⟩
+                · have hyx : y ≠ x := fun e => hxbs (e ▸ hy)
+                  obtain ⟨a, b⟩ := h2 y hy
+                  rw [Env.set_ne _ _ hyx] at a
+                  exact ⟨a, b⟩
+              · simp only [List.map_cons, List.mem_cons, not_or] at hy
+                rw [h3 y hy.2, Env.set_ne _ _ hy.1]
+          | live _ => left; rfl
+          | moved => left; rfl
+        · left; rfl
+
+theorem openArm_cases (p : Place) (fs : List Val) (moves : Bool) (bs : Core.Binds) (ρ : Env)
+    (tr : Trace) : Core.openArm Core.declare p fs moves bs ρ tr = .stuck ∨
+    ∃ ρ1, Core.openArm Core.declare p fs moves bs ρ tr = .ok ((), ρ1) tr ∧
+      (∀ y, y ∈ bs.map (·.2) → ∃ v, ρ1 y = .live v) ∧
+      (moves = true → ρ1 p.slot = .moved) ∧
+      (∀ y, y ∉ bs.map (·.2) → (moves = true → y ≠ p.slot) → ρ1 y = ρ y) := by
+  unfold Core.openArm
+  cases moves with
+  | false =>
+    simp only [Bool.false_eq_true, ite_false]
+    rcases bindFields_cases false fs bs ρ tr with h | ⟨ρ1, h1, h2, h3⟩
+    · left; exact h
+    · right
+      exact ⟨ρ1, h1, fun y hy => (h2 y hy).2, fun h => by simp at h, fun y hy _ => h3 y hy⟩
+  | true =>
+    simp only [ite_true]
+    split
+    · simp only [bind_app, Core.takeSlot, get_app, andThen_ok]
+      cases hx : ρ p.slot with
+      | live v =>
+        simp only [bind_app, put_app, andThen_ok, pure_app]
+        rcases bindFields_cases true fs bs (ρ.set p.slot .moved) tr with h | ⟨ρ1, h1, h2, h3⟩
+        · left; exact h
+        · right
+          have hxbs : p.slot ∉ bs.map (·.2) := fun hm => by
+            have := (h2 _ hm).1; rw [Env.set_eq] at this; cases this
+          refine ⟨ρ1, h1, fun y hy => (h2 y hy).2, fun _ => ?_, fun y hy hne => ?_⟩
+          · rw [h3 _ hxbs, Env.set_eq]
+          · rw [h3 y hy, Env.set_ne _ _ (hne (by trivial))]
+      | moved => left; rfl
+      | absent => left; rfl
+    · left; rfl
+
+theorem DV.noEx (h : DV L ρ fr oS oV) : DV L ρ fr oS oV.noEx := by
+  match oS, h with
+  | .ok ((), ρ') tr, ⟨fr', h1, h2⟩ => subst h1; exact ⟨fr', rfl, h2⟩
+  | .exit _ _ _, h => exact h.elim
+  | .panic _, h => simp only [DV] at h; subst h; rfl
+  | .timeout _, h => simp only [DV] at h; subst h; rfl
+  | .stuck, _ => trivial
+
+/-- `break`, `continue`, and `return` in a function: the variables are dropped, then
+the exit leaves. -/
+theorem DV.exit {x : Exit} {β : Type} (hfr : FR ρ fr) (h : DV L ρ fr oS oV) :
+    XRel s L (oS.andThen fun _ ρ tr => .ok (x, ρ) tr)
+      (oV.andThen fun u fr tr =>
+        (expectUnit u fr tr).andThen fun _ fr tr => (.exit x fr tr : Out Drops.Frame β)) := by
+  match oS, h with
+  | .ok ((), ρ') tr', ⟨fr', h1, hfl, hnd, hin, hout⟩ =>
+    subst h1
+    simp only [andThen_ok, expectUnit_unit]
+    refine ⟨fr', rfl, hnd, fun y hy => ⟨(hin y hy).2.1, (hin y hy).2.2⟩, fun y hy => ?_,
+      fun _ y w hy hl => ?_, fun _ y hy hm => ?_⟩
+    · rw [(hout y hy).2, (hout y hy).1, hfr.env]
+    · rw [(hout y hy).1] at hl; rw [hfl]; exact hfr.live y w hl
+    · rw [(hout y hy).1] at hm; rw [hfl]; exact hfr.moved y hm
+  | .exit _ _ _, h => exact h.elim
+  | .panic _, h => simp only [DV] at h; subst h; rfl
+  | .timeout _, h => simp only [DV] at h; subst h; rfl
+  | .stuck, _ => trivial
+
+theorem FR.dv (h : FR ρ fr) : ∀ y, (fr.env y = ρ y ∧ (∀ v, ρ y = .live v → fr.flags y = true) ∧
+    (ρ y = .moved → fr.flags y = false)) ∨ (ρ y = .absent ∧ fr.env y = .moved) :=
+  fun y => Or.inl ⟨by rw [h.env], h.live y, h.moved y⟩
+
+
+theorem Core_eval_letE (H : Handlers) (x : Nat) (ty : Ty) (init body : Core.Expr) (ρ : Env)
+    (tr : Trace) : Core.eval H (.letE x ty init body) ρ tr =
+      (Core.eval H init ρ tr).andThen fun v ρ tr => (Core.declare x v ρ tr).andThen
+        fun _ ρ tr => (Core.eval H body ρ tr).ens (Core.endScope H x) := by
+  simp only [Core.eval, bind_app, ensure_app]
+
+theorem Drops_eval_letE (H : Handlers) (x : Nat) (init body : Drops.Expr) (fr : Drops.Frame)
+    (tr : Trace) : Drops.eval H (.letE x init body) fr tr =
+      (Drops.eval H init fr tr).andThen fun v fr tr =>
+        ((Core.declare x v fr.env tr).mapS fun ρ => { fr with env := ρ }).andThen fun _ fr tr =>
+          (Drops.eval H body fr tr).ens (Drops.onEnv (Drops.endClean x)) := by
+  simp only [Drops.eval, bind_app, ensure_app, onEnv_app]
+
+theorem Drops_eval_seq_setFlag (H : Handlers) (x : Nat) (b : Bool) (e : Drops.Expr)
+    (fr : Drops.Frame) (tr : Trace) : Drops.eval H (.seq (.setFlag x b) e) fr tr =
+      Drops.eval H e { fr with flags := fun y => if y = x then b else fr.flags y } tr := by
+  simp only [Drops.eval, bind_app, setFlag_app, pure_app, andThen_ok, expectUnit_unit]
+
+/-! ## Evaluation -/
+
+/-- Unfold both evaluators, and compute everything that uses no handler and needs no
+case split. `step [h, ..]` also uses the given facts. -/
+local syntax "step" : tactic
+local syntax "step" "[" Lean.Parser.Tactic.simpLemma,* "]" : tactic
+local macro_rules
+  | `(tactic| step) => `(tactic| step [])
+  | `(tactic| step [$xs,*]) => `(tactic| simp (config := { failIfUnchanged := false }) only [
+      bind_app, noExit_app, ensure_app, onEnv_app, setFlag_app, pure_app, get_app, put_app,
+      stuck_app, panic_app, exit_app, emit_app, andThen_ok, andThen_exit, andThen_panic,
+      andThen_timeout, andThen_stuck, andThen_assoc, mapS_ok, mapS_exit, mapS_panic,
+      mapS_timeout, mapS_stuck, mapS_lift, noEx_ok, noEx_exit, noEx_panic, noEx_timeout,
+      noEx_stuck, expectUnit_unit, Core.eval, Drops.eval, Core.evalArgs, Drops.evalArgs,
+      lowerE, lowerArgs, dropIfLive, Core.readCopy, Core.takeSlot, Core.declare,
+      Core.assignTo, Drops.storeAt, Drops.dropAt, Env.set_app, ite_true, ite_false,
+      eq_self_iff_true, Bool.false_eq_true, $xs,*])
+
+mutual
+theorem eval_sim (hH : HR HC HD) (self : Bool) : ∀ (e : Core.Expr) (brk ret : List Nat)
+    (ρ : Env) (fr : Drops.Frame) (tr : Trace), FR ρ fr →
+    Rel HC self brk ret Eq (Core.eval HC e ρ tr) (Drops.eval HD (lowerE self brk ret e) fr tr)
+  | .int t i, _, _, ρ, fr, tr, h => by step; exact Rel.ok rfl h
+  | .bool b, _, _, ρ, fr, tr, h => by step; exact Rel.ok rfl h
+  | .unit, _, _, ρ, fr, tr, h => by step; exact Rel.ok rfl h
+  | .copy p, _, _, ρ, fr, tr, h => by
+      obtain ⟨rfl, hl, hm⟩ := h
+      step
+      cases hx : fr.env p.slot with
+      | live v =>
+        cases hr : v.read p.path with
+        | some w =>
+          by_cases hc : w.isCopy = true
+          · step [hx, hr, hc]; exact Rel.ok rfl ⟨rfl, hl, hm⟩
+          · step [hx, hr, hc]; trivial
+        | none => step [hx, hr]; trivial
+      | moved => step [hx]; trivial
+      | absent => step [hx]; trivial
+  | .move x, _, _, ρ, fr, tr, h => by
+      obtain ⟨rfl, hl, hm⟩ := h
+      step
+      cases hx : fr.env x with
+      | live v =>
+        step [hx]
+        exact Rel.ok rfl (FR.setSlot ⟨rfl, hl, hm⟩ x .moved false (by simp) (fun _ => rfl))
+      | moved => step [hx]; trivial
+      | absent => step [hx]; trivial
+  | .un op e, brk, ret, ρ, fr, tr, h => by
+      step
+      refine Rel.andThen (eval_sim hH self e brk ret ρ fr tr h) ?_
+      rintro v _ ρ1 fr1 tr1 rfl h1
+      exact Rel.uniform (uniform_evalUn op v) h1
+  | .bin op a b, brk, ret, ρ, fr, tr, h => by
+      step
+      refine Rel.andThen (Rel.noEx (eval_sim hH self a brk ret ρ fr tr h) brk ret) ?_
+      rintro v _ ρ1 fr1 tr1 rfl h1
+      refine Rel.andThen (Rel.noEx (eval_sim hH self b brk ret ρ1 fr1 tr1 h1) brk ret) ?_
+      rintro w _ ρ2 fr2 tr2 rfl h2
+      exact Rel.uniform (uniform_evalBin op v w) h2
+  | .mkStruct sid order args, brk, ret, ρ, fr, tr, h => by
+      step
+      refine Rel.andThen (evalArgs_sim hH self args brk ret ρ fr tr h) ?_
+      rintro vs _ ρ1 fr1 tr1 rfl h1
+      exact Rel.uniform (uniform_buildStruct sid order vs) h1
+  | .mkEnum eid k args, brk, ret, ρ, fr, tr, h => by
+      step
+      refine Rel.andThen (evalArgs_sim hH self args brk ret ρ fr tr h) ?_
+      rintro vs _ ρ1 fr1 tr1 rfl h1
+      exact Rel.ok rfl h1
+  | .boxNew e, brk, ret, ρ, fr, tr, h => by
+      step
+      refine Rel.andThen (eval_sim hH self e brk ret ρ fr tr h) ?_
+      rintro v _ ρ1 fr1 tr1 rfl h1
+      exact Rel.ok rfl h1
+  | .unbox e, brk, ret, ρ, fr, tr, h => by
+      step
+      refine Rel.andThen (eval_sim hH self e brk ret ρ fr tr h) ?_
+      rintro v _ ρ1 fr1 tr1 rfl h1
+      exact Rel.uniform (uniform_unbox v) h1
+  | .call f args, brk, ret, ρ, fr, tr, h => by
+      step
+      refine Rel.andThen (evalArgs_sim hH self args brk ret ρ fr tr h) ?_
+      rintro vs _ ρ1 fr1 tr1 rfl h1
+      exact Rel.lift (hH.call f vs tr1) h1
+  | .ite c t e, brk, ret, ρ, fr, tr, h => by
+      step
+      refine Rel.andThen (eval_sim hH self c brk ret ρ fr tr h) ?_
+      rintro v _ ρ1 fr1 tr1 rfl h1
+      cases v with
+      | bool b =>
+        cases b
+        · exact eval_sim hH self e brk ret ρ1 fr1 tr1 h1
+        · exact eval_sim hH self t brk ret ρ1 fr1 tr1 h1
+      | _ => trivial
+  | .letE x ty init body, brk, ret, ρ, fr, tr, h => by
+      simp only [lowerE]
+      rw [Core_eval_letE, Drops_eval_letE]
+      refine Rel.andThen (eval_sim hH self init brk ret ρ fr tr h) ?_
+      rintro v _ ρ1 fr1 tr1 rfl ⟨rfl, hl, hm⟩
+      simp only [Core.declare, bind_app, get_app, andThen_ok]
+      cases hx : fr1.env x with
+      | live _ => simp only [hx, stuck_app, mapS_stuck, andThen_stuck]; trivial
+      | moved => simp only [hx, stuck_app, mapS_stuck, andThen_stuck]; trivial
+      | absent =>
+        simp only [hx, put_app, mapS_ok, andThen_ok, Drops_eval_seq_setFlag]
+        rw [← seqAll_single (Core.endScope HC) x, ← seqAll_single Drops.endClean x]
+        exact scope_sim hH [x] (eval_dropIfLive HD x)
+          (eval_sim hH self body (x :: brk) (x :: ret) _ _ tr1
+            (FR.setSlot ⟨rfl, hl, hm⟩ x (.live v) true (fun _ _ => rfl) (by simp)))
+  | .seq a b, brk, ret, ρ, fr, tr, h => by
+      step
+      refine Rel.andThen (eval_sim hH self a brk ret ρ fr tr h) ?_
+      rintro v _ ρ1 fr1 tr1 rfl h1
+      refine Rel.andThen (Rel.lift (hH.drop v tr1) h1) ?_
+      rintro _ _ ρ2 fr2 tr2 _ h2
+      exact eval_sim hH self b brk ret ρ2 fr2 tr2 h2
+  | .assign ⟨x, []⟩ e, brk, ret, ρ, fr, tr, h => by
+      step
+      refine Rel.andThen (eval_sim hH self e brk ret ρ fr tr h) ?_
+      rintro v _ ρ1 fr1 tr1 rfl ⟨rfl, hl, hm⟩
+      cases hx : fr1.env x with
+      | live old =>
+        have hf := hl x old hx
+        cases hd : HC.drop old tr1 with
+        | ok u tr2 =>
+          have hd' := hH.drop old tr1 (by simp [hd])
+          step [hx, hf, Val.read, Val.write, lift_app, hd, hd']
+          rw [Env.set_set]
+          exact Rel.ok rfl (FR.setSlot ⟨rfl, hl, hm⟩ x (.live v) true (fun _ _ => rfl) (by simp))
+        | panic tr2 =>
+          have hd' := hH.drop old tr1 (by simp [hd])
+          step [hx, hf, Val.read, Val.write, lift_app, hd, hd']; rfl
+        | timeout tr2 =>
+          have hd' := hH.drop old tr1 (by simp [hd])
+          step [hx, hf, Val.read, Val.write, lift_app, hd, hd']; rfl
+        | stuck => step [hx, hf, Val.read, Val.write, lift_app, hd]; trivial
+      | moved =>
+        step [hx, hm x hx]
+        exact Rel.ok rfl (FR.setSlot ⟨rfl, hl, hm⟩ x (.live v) true (fun _ _ => rfl) (by simp))
+      | absent => step [hx]; trivial
+  | .assign ⟨x, pr :: ps⟩ e, brk, ret, ρ, fr, tr, h => by
+      step
+      refine Rel.andThen (eval_sim hH self e brk ret ρ fr tr h) ?_
+      rintro v _ ρ1 fr1 tr1 rfl ⟨rfl, hl, hm⟩
+      cases hx : fr1.env x with
+      | live old =>
+        cases hr : old.read (pr :: ps) with
+        | none => step [hx, hr]; trivial
+        | some w =>
+          obtain ⟨n1, hn1⟩ := Val.write_of_read _ old w .hole hr
+          obtain ⟨n2, hn2⟩ := Val.write_of_read _ old w v hr
+          cases hd : HC.drop w tr1 with
+          | ok u tr2 =>
+            have hd' := hH.drop w tr1 (by simp [hd])
+            step [hx, hr, hn1, hn2, lift_app, hd, hd', Val.read_of_write _ _ _ _ hn1,
+              Val.write_write _ _ _ _ v hn1, Val.needsDrop]
+            rw [Env.set_set]
+            exact Rel.ok rfl (FR.setLive ⟨rfl, hl, hm⟩ hx n2)
+          | panic tr2 =>
+            have hd' := hH.drop w tr1 (by simp [hd])
+            step [hx, hr, hn1, hn2, lift_app, hd, hd']; rfl
+          | timeout tr2 =>
+            have hd' := hH.drop w tr1 (by simp [hd])
+            step [hx, hr, hn1, hn2, lift_app, hd, hd']; rfl
+          | stuck => step [hx, hr, hn1, hn2, lift_app, hd]; trivial
+      | moved => step [hx]; trivial
+      | absent => step [hx]; trivial
+  | .print e, brk, ret, ρ, fr, tr, h => by
+      step
+      refine Rel.andThen (eval_sim hH self e brk ret ρ fr tr h) ?_
+      rintro v _ ρ1 fr1 tr1 rfl h1
+      refine Rel.andThen (Rel.uniform (uniform_printVal v) h1) ?_
+      rintro _ _ ρ2 fr2 tr2 _ h2
+      exact Rel.ok rfl h2
+  | .matchE p arms, brk, ret, ρ, fr, tr, h => by
+      obtain ⟨rfl, hl, hm⟩ := h
+      simp only [Core.eval, Drops.eval, lowerE, bind_app, onEnv_app]
+      rcases variantAt_cases p fr.env tr with hv | ⟨k, fs, hv⟩
+      · rw [hv]; trivial
+      · rw [hv]
+        simp only [andThen_ok, mapS_ok]
+        exact evalArms_sim hH self arms brk ret p k fs fr.env { fr with env := fr.env } tr
+          ⟨rfl, hl, hm⟩
+  | .loop bk body, brk, ret, ρ, fr, tr, h => by
+      simp only [Core.eval, Drops.eval, lowerE, bind_app, pure_app]
+      rw [hH.rounds]
+      refine Rel.andThen (rounds_sim (fun ρ fr tr h => ?_) HC.rounds ρ fr tr h) ?_
+      · simp only [bind_app]
+        refine Rel.andThen (eval_sim hH self body [] ret ρ fr tr h) ?_
+        rintro v _ ρ1 fr1 tr1 rfl h1
+        exact (Rel.uniform (uniform_expectUnit v) h1).mono fun _ _ _ => trivial
+      · rintro _ _ ρ1 fr1 tr1 _ h1
+        exact Rel.ok rfl h1
+  | .brk, brk, ret, ρ, fr, tr, h => by
+      simp only [Core.eval, Drops.eval, lowerE, bind_app, exit_app]
+      show XRel true brk (exitK HC self brk ret .brk ρ tr) _
+      rw [exitK_app]
+      exact DV.exit h (dropVars_sim hH brk ρ fr tr h.dv)
+  | .cont, brk, ret, ρ, fr, tr, h => by
+      simp only [Core.eval, Drops.eval, lowerE, bind_app, exit_app]
+      show XRel true brk (exitK HC self brk ret .cont ρ tr) _
+      rw [exitK_app]
+      exact DV.exit h (dropVars_sim hH brk ρ fr tr h.dv)
+  | .ret e, brk, ret, ρ, fr, tr, h => by
+      cases self with
+      | false =>
+        simp only [Core.eval, Drops.eval, lowerE, bind_app, exit_app, noExit_app, pure_app,
+          andThen_assoc, andThen_ok, Bool.false_eq_true, ite_false]
+        refine Rel.andThen (eval_sim hH false e brk ret ρ fr tr h) ?_
+        rintro v _ ρ1 fr1 tr1 rfl h1
+        show XRel false ret (exitK HC false brk ret (.ret v) ρ1 tr1) _
+        rw [exitK_app]
+        exact DV.exit h1 (DV.noEx (dropVars_sim hH ret ρ1 fr1 tr1 h1.dv))
+      | true => sorry
+  | .coerce ty e, brk, ret, ρ, fr, tr, h => by
+      simp only [Core.eval, lowerE, bind_app, stuck_app]
+      exact Rel.coerce (eval_sim hH self e brk ret ρ fr tr h)
+
+theorem evalArgs_sim (hH : HR HC HD) (self : Bool) : ∀ (as : Core.Args) (brk ret : List Nat)
+    (ρ : Env) (fr : Drops.Frame) (tr : Trace), FR ρ fr →
+    Rel HC self brk ret Eq (Core.evalArgs HC as ρ tr)
+      (Drops.evalArgs HD (lowerArgs self brk ret as) fr tr)
+  | .nil, _, _, ρ, fr, tr, h => by step; exact Rel.ok rfl h
+  | .cons e rest, brk, ret, ρ, fr, tr, h => by
+      step
+      refine Rel.andThen (Rel.noEx (eval_sim hH self e brk ret ρ fr tr h) brk ret) ?_
+      rintro v _ ρ1 fr1 tr1 rfl h1
+      refine Rel.andThen (evalArgs_sim hH self rest brk ret ρ1 fr1 tr1 h1) ?_
+      rintro vs _ ρ2 fr2 tr2 rfl h2
+      exact Rel.ok rfl h2
+
+theorem evalArms_sim (hH : HR HC HD) (self : Bool) : ∀ (arms : Core.Arms) (brk ret : List Nat)
+    (p : Place) (k : Nat) (fs : List Val) (ρ : Env) (fr : Drops.Frame) (tr : Trace), FR ρ fr →
+    Rel HC self brk ret Eq (Core.evalArms HC p k fs arms ρ tr)
+      (Drops.evalArms HD p k fs (lowerArms self brk ret p.slot arms) fr tr)
+  | .nil, _, _, p, k, fs, ρ, fr, tr, _ => by simp only [Core.evalArms, stuck_app]; trivial
+  | .wild body, brk, ret, p, k, fs, ρ, fr, tr, h => by
+      simp only [Core.evalArms, Drops.evalArms, lowerArms]
+      exact eval_sim hH self body brk ret ρ fr tr h
+  | .cons k' moves bs body rest, brk, ret, p, k, fs, ρ, fr, tr, h => by
+      simp only [Core.evalArms, Drops.evalArms, lowerArms]
+      by_cases hk : k' = k
+      · simp only [hk, ite_true, eq_self_iff_true, bind_app, ensure_app, onEnv_app]
+        obtain ⟨rfl, hl, hm⟩ := h
+        rcases openArm_cases p fs moves bs fr.env tr with ho | ⟨ρ1, ho, hlive, hmv, hsame⟩
+        · rw [ho]; trivial
+        · rw [ho]
+          simp only [andThen_ok, mapS_ok]
+          rw [closeArm_eq, closeArm_eq]
+          cases moves with
+          | false =>
+            simp only [Bool.false_eq_true, ite_false]
+            rw [eval_setFlags]
+            refine scope_sim hH (armVars bs) (fun _ _ => rfl)
+              (eval_sim hH self body _ _ ρ1 _ tr ⟨rfl, fun y v hv => ?_, fun y hv => ?_⟩)
+            · show (if y ∈ bs.map (·.2) then true else fr.flags y) = true
+              by_cases hy : y ∈ bs.map (·.2)
+              · simp [hy]
+              · rw [hsame y hy (fun h => by simp at h)] at hv
+                simp [hy, hl y v hv]
+            · show (if y ∈ bs.map (·.2) then true else fr.flags y) = false
+              by_cases hy : y ∈ bs.map (·.2)
+              · obtain ⟨w, hw⟩ := hlive y hy; rw [hw] at hv; cases hv
+              · rw [hsame y hy (fun h => by simp at h)] at hv
+                simp [hy, hm y hv]
+          | true =>
+            simp only [ite_true, Drops.eval, bind_app, setFlag_app, pure_app, andThen_ok,
+              expectUnit_unit]
+            rw [eval_setFlags]
+            refine scope_sim hH (armVars bs) (fun _ _ => rfl)
+              (eval_sim hH self body _ _ ρ1 _ tr ⟨rfl, fun y v hv => ?_, fun y hv => ?_⟩)
+            · show (if y ∈ bs.map (·.2) then true else
+                (if y = p.slot then false else fr.flags y)) = true
+              by_cases hy : y ∈ bs.map (·.2)
+              · simp [hy]
+              · by_cases hyx : y = p.slot
+                · subst hyx; rw [hmv rfl] at hv; cases hv
+                · rw [hsame y hy (fun _ => hyx)] at hv
+                  simp [hy, hyx, hl y v hv]
+            · show (if y ∈ bs.map (·.2) then true else
+                (if y = p.slot then false else fr.flags y)) = false
+              by_cases hy : y ∈ bs.map (·.2)
+              · obtain ⟨w, hw⟩ := hlive y hy; rw [hw] at hv; cases hv
+              · by_cases hyx : y = p.slot
+                · simp only [hy, ↓reduceIte]; simp [hyx]
+                · rw [hsame y hy (fun _ => hyx)] at hv
+                  simp [hy, hyx, hm y hv]
+      · simp only [hk, ite_false]
+        exact evalArms_sim hH self rest brk ret p k fs ρ fr tr h
+end
 
 end RustSpec.LowerDropsProof
