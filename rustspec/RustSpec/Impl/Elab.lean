@@ -38,7 +38,8 @@ share a constructor are told apart like this:
 | `nil`, `nilDead` | `dead` |
 | `stmt`, `stmtNoSemi`; `letS`, `letTy` | the `;`; the annotation |
 
-`matchPlace` is tried first; only if it fails and the path is not empty is
+`elabMatch` does the four `match` rules, given the results of their recursive
+premises. `matchPlace` is tried first; only if it fails and the path is not empty is
 `matchUnbox` tried. Both can never succeed: an arm that moves under
 `matchUnbox` moves under `matchPlace` too, because `Surface.moves` looks only at
 the field indices of the pattern, and there `elabPat` rejects it.
@@ -148,6 +149,58 @@ def finishInt (G : Globals) (Δ : Locals) (t : IntTy) (c : Core.Expr) (cs : List
     | some ca => some (.letE Δ.length (.int t) c ca, joinArms cs)
     | none => none
   else none
+
+/-- The place a scrutinee names, if it is one. -/
+def placeOf : SExpr → Option SPlace
+  | .place sp => some sp
+  | _ => none
+
+/-- The four `match` rules, given the results of their recursive premises: `sc` is the
+scrutinee elaborated with nothing expected, and `arms Δ' scr` the arms elaborated in `Δ'`
+for scrutinee kind `scr`.
+
+On a place of enum type, `matchPlace` is tried first, and only if it fails and the path is
+not empty, `matchUnbox`. On a place of another type only `matchInt` can apply, and on
+anything else `matchValue` or `matchInt`, by the type of `sc`. -/
+def elabMatch (G : Globals) (Δ : Locals) (s : SExpr) (sc : Option (Core.Expr × Ty))
+    (arms : Locals → Scrut → Option (List CArm)) : Option (Core.Expr × Ty) :=
+  match placeOf s with
+  | some sp =>
+    match elabP G Δ sp with
+    | some (v, p, .enum eid) =>
+      match (match arms Δ (.enum eid false (p.path.isEmpty && v.name != "self")) with
+             | some cs => finishPlace G eid p cs
+             | none => none) with
+      | some r => some r
+      | none =>
+        if p.path ≠ [] then
+          match sc with
+          | some (c, T) =>
+            if T = .enum eid then
+              match arms (Δ.push "" (.enum eid) false) (.enum eid true true) with
+              | some cs => if anyMoving cs = true then finishOwned G Δ eid c cs else none
+              | none => none
+            else none
+          | none => none
+        else none
+    | _ =>
+      match sc with
+      | some (c, .int t) =>
+        match arms (Δ.push "" (.int t) false) (.int t) with
+        | some cs => finishInt G Δ t c cs
+        | none => none
+      | _ => none
+  | none =>
+    match sc with
+    | some (c, .enum eid) =>
+      match arms (Δ.push "" (.enum eid) false) (.enum eid true true) with
+      | some cs => finishOwned G Δ eid c cs
+      | none => none
+    | some (c, .int t) =>
+      match arms (Δ.push "" (.int t) false) (.int t) with
+      | some cs => finishInt G Δ t c cs
+      | none => none
+    | _ => none
 
 /-! ## Expressions, fields, arguments, arms, blocks -/
 
@@ -304,45 +357,8 @@ def elabE (G : Globals) (K : Ctl) (Δ : Locals) (exp : Option Ty) : SExpr → Op
     | some (c, .bool) => some (.print c, .unit)
     | some (c, .int _) => some (.print c, .unit)
     | _ => none
-  -- `matchPlace`, else `matchUnbox`; or `matchInt` on a place
-  | .matchE (.place sp) arms =>
-    match elabP G Δ sp with
-    | some (v, p, .enum eid) =>
-      match (match elabArms G K Δ exp (.enum eid false (p.path.isEmpty && v.name != "self")) []
-                arms with
-             | some cs => finishPlace G eid p cs
-             | none => none) with
-      | some r => some r
-      | none =>
-        if p.path ≠ [] then
-          match elabPlace G Δ sp with
-          | some (c, T) =>
-            if T = .enum eid then
-              match elabArms G K (Δ.push "" (.enum eid) false) exp (.enum eid true true) [] arms with
-              | some cs => if anyMoving cs = true then finishOwned G Δ eid c cs else none
-              | none => none
-            else none
-          | none => none
-        else none
-    | _ =>
-      match elabPlace G Δ sp with
-      | some (c, .int t) =>
-        match elabArms G K (Δ.push "" (.int t) false) exp (.int t) [] arms with
-        | some cs => finishInt G Δ t c cs
-        | none => none
-      | _ => none
-  -- `matchValue` or `matchInt`; here `s` is not a place
   | .matchE s arms =>
-    match elabE G K Δ none s with
-    | some (c, .enum eid) =>
-      match elabArms G K (Δ.push "" (.enum eid) false) exp (.enum eid true true) [] arms with
-      | some cs => finishOwned G Δ eid c cs
-      | none => none
-    | some (c, .int t) =>
-      match elabArms G K (Δ.push "" (.int t) false) exp (.int t) [] arms with
-      | some cs => finishInt G Δ t c cs
-      | none => none
-    | _ => none
+    elabMatch G Δ s (elabE G K Δ none s) (fun Δ' sc => elabArms G K Δ' exp sc [] arms)
   | .loop b =>
     match elabB G { K with loop := true } Δ false (some .unit) b with
     | some (c, T) =>

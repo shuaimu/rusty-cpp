@@ -86,3 +86,9 @@ found none that we accept and rustc rejects, and none that behaves differently.
 ## Frozen for the proofs of milestone 2 (2026-12-17)
 
 From here on, a rule changes only because of a counterexample, as in milestone 1.
+
+## p7-1 and p7-2 (2026-12-17): no rule changed
+
+Found by the random broken programs, after the freeze. Both reject more than rustc, and only
+programs with code that can never run: an assignment to a variable without `mut` there, and
+`{ return 7; 8 };` as the last statement of a function. Listed in `milestone-2.md`.

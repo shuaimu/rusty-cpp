@@ -39,13 +39,15 @@ iterators; moving out of a struct field.
    of `n`. So `let x = if c { return 9 } else { 255 }; x` in a function that gives a `u8` is
    rejected: the `255` is already an `i32`.
 7. Code that can never run, after `return`, `break` or `continue`, is still checked for use
-   after move. rustc checks only its types (`spec-issues/p3-1.md`).
+   after move and for assignments to variables without `mut`. rustc checks only its types
+   (`spec-issues/p3-1.md`, `p7-1.md`).
 8. `if let _ = e` and `while let _ = e` are rejected (`spec-issues/p1-1.md`). rustc accepts
    them with a warning.
 9. More that rustc accepts and we reject, found by the review (`spec-issues/p8-2.md`). None
    of it is common in real code:
    - exits in odd places: `let x = return;`, `Box::new(return)`, `0..(return)`, and
-     `x = return 5;` as the last statement of a function that gives a value;
+     `x = return 5;` or `{ return 7; 8 };` as the last statement of a function that gives a
+     value (`p7-2.md`);
    - `match x { _ => .. }` when `x` has been moved;
    - using `x` in any arm of `match *x` when some arm moves, and `*x = ..` after `*x` was
      moved out;
