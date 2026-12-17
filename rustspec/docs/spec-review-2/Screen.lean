@@ -1203,6 +1203,16 @@ def n24_binding_named_like_variant_unqualified : SProgram :=
     "A" []) (SExpr.block SBlock.nil) SArms.nil)))))]
 #guard ok n24_binding_named_like_variant_unqualified "exit 0   out: 4"
 
+-- n26_prelude_names_as_variables: rustc: exit 0 out: 10
+def n26_prelude_names_as_variables : SProgram :=
+  [SItem.fn "main" [] STy.unit (SBlock.letS false "Box" none (SExpr.int false 1 none) (SBlock.letS
+    false "String" none (SExpr.int false 2 none) (SBlock.letS false "drop" none (SExpr.int false 3
+    none) (SBlock.letS false "Vec" none (SExpr.int false 4 none) (SBlock.stmt true (SExpr.print
+    (SExpr.bin (SBinOp.op BinOp.add) (SExpr.bin (SBinOp.op BinOp.add) (SExpr.bin (SBinOp.op
+    BinOp.add) (SExpr.place (SPlace.var "Box")) (SExpr.place (SPlace.var "String"))) (SExpr.place
+    (SPlace.var "drop"))) (SExpr.place (SPlace.var "Vec")))) SBlock.nil)))))]
+#guard ok n26_prelude_names_as_variables "exit 0   out: 10"
+
 -- r01_list_sum_recursive: rustc: exit 0 out: 3
 def r01_list_sum_recursive : SProgram :=
   [SItem.enum "L" [("Nil", []), ("Cons", [STy.int IntTy.i32, STy.box (STy.named "L")])], SItem.fn
