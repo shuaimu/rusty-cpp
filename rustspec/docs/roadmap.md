@@ -142,10 +142,18 @@ a panic.
 3. Phase B: freeze the spec, prove.
 4. Done when the gate passes on a clean checkout, including all earlier tests.
 
-After milestone 2 we also look at the cost of the proofs. Milestone 1 has 1,300 lines of
-spec and 4,400 lines of proof. If the proof grows much faster than the spec, or if each
-feature means the same edits in ten files, the experiment of generating passes from the
-rules comes before milestone 3, not after.
+**The cost of the proofs, looked at after milestone 2.** The question was whether to
+generate passes from the rules before milestone 3.
+
+| | Milestone 1 | Milestone 2 | Growth |
+|---|---|---|---|
+| Spec, lines | 1,321 | 1,965 | 49% |
+| Proofs, lines | 4,399 | 7,488 | 70% |
+
+Each proof took its worker between 11 and 42 minutes, the statements did not change, and
+the proof of the whole compiler needed no edit at all. So: **not needed before milestone
+3.** Milestone 3 replaces the memory model, which touches every interpreter, so we look
+again after its first experiment.
 
 ## Decisions for Shuai
 
@@ -159,6 +167,13 @@ rules comes before milestone 3, not after.
    generics as C++ templates, then we must not copy generic code per type in milestone 4
    without also keeping the generic form. This one should be settled before milestone 4.
 3. **Is `tap`, then `either`, the right first goal,** or is there a crate that matters more?
+4. **Should code that never runs be checked like rustc does it?** We check code after
+   `return`, `break` or `continue` for moves and `mut`; rustc checks only its types. In one
+   run of 2,000 broken programs, this explains 103 of the 228 that rustc accepts and we
+   reject. So far the decision was to keep it simple, since such code is rare when people
+   write it. It is less rare in expanded macros, so milestone 6 at the latest should change
+   it: dead code is checked for its types and then left out of Core (`spec-issues/p3-1.md`,
+   option 1; also removes p7-1 and p7-2).
 
 ## Repeating the numbers
 
