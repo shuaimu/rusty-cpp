@@ -480,6 +480,9 @@ def main(argv=None):
     ap.add_argument('--max-shrink', type=int, default=6, help='failures to shrink')
     ap.add_argument('--stop-after', type=int, default=0, help='stop after this many failures')
     ap.add_argument('--failures', default=os.path.join(HERE, 'failures'))
+    ap.add_argument('--save-one-sided', metavar='DIR',
+                    help='save the mutants that rustc accepts and rustspec rejects, to check by hand '
+                         'that each is a documented restriction')
     ap.add_argument('--max-rustc-reject', type=float, default=0.01,
                     help='largest allowed share of generated programs rustc rejects')
     ap.add_argument('--timeout-rustc', type=float, default=120)
@@ -549,6 +552,16 @@ def main(argv=None):
                     stop.set()
     elapsed = time.time() - t0
 
+    if a.save_one_sided:
+        os.makedirs(a.save_one_sided, exist_ok=True)
+        for c in done:
+            if (c.kind == 'broken' and c.ref is not None and c.ours
+                    and all(o.status == 'reject' for o in c.ours.values())):
+                o = next(iter(c.ours.values()))
+                with open(os.path.join(a.save_one_sided, '%s-%s.rs' % (c.info.get('mutation', '?'), c.name)), 'w') as f:
+                    f.write('// mutation %s; rustc accepts; %s\n' % (
+                        c.info.get('mutation', '?'), ' '.join((o.err or '').split())[:200]))
+                    f.write(c.src)
     failed = [c for c in done if c.fails]
     # shrink and save
     saved = []
