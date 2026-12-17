@@ -1,9 +1,13 @@
 #!/usr/bin/env bash
 # Tests of the parser, the printer and the command line. See tests/parser/Tests.lean.
 #
-#   tests/parser/run.sh          everything
-#   tests/parser/run.sh --quick  fewer random trees and programs
-#   KEEP=1 tests/parser/run.sh   keep the work directory
+#   tests/parser/run.sh           everything
+#   tests/parser/run.sh --quick   fewer random trees and programs
+#   tests/parser/run.sh --no-exe  build only the parser and the printer, and skip
+#                                 what needs the `rustspec` executable (the
+#                                 command line tests of 2 and `rustspec run` on
+#                                 accept/), for when the other passes do not build
+#   KEEP=1 tests/parser/run.sh    keep the work directory
 #
 # 1. Unit tests in Lean: expected trees, rejected sources, parse (print p) = p
 #    on random trees.
@@ -23,7 +27,14 @@ set -uo pipefail
 cd "$(dirname "$0")/../.."
 export PATH="$HOME/.elan/bin:$PATH"
 RUSTC=${RUSTC:-"rustc +1.95.0"}
-quick=0; [ "${1:-}" = --quick ] && quick=1
+quick=0; exe=1
+for a in "$@"; do
+  case "$a" in
+    --quick) quick=1 ;;
+    --no-exe) exe=0 ;;
+    *) echo "usage: tests/parser/run.sh [--quick] [--no-exe]"; exit 2 ;;
+  esac
+done
 rounds=3000; ngen=40
 [ $quick = 1 ] && { rounds=500; ngen=8; }
 fail=0
@@ -32,21 +43,24 @@ bad() { echo "FAIL  $1"; fail=1; }
 work=$(mktemp -d)
 if [ -n "${KEEP:-}" ]; then echo "work directory: $work"; else trap 'rm -rf "$work"' EXIT; fi
 
-if lake build > "$work/build.log" 2>&1; then ok "lake build"
-else bad "lake build"; grep -v '^trace' "$work/build.log" | tail -20; exit 1; fi
+targets=(RustSpec.Impl.Parser RustSpec.Impl.Print)
+[ $exe = 1 ] && targets+=(rustspec)
+if lake build "${targets[@]}" > "$work/build.log" 2>&1; then ok "lake build ${targets[*]}"
+else bad "lake build ${targets[*]}"; grep -v '^trace' "$work/build.log" | tail -20; exit 1; fi
 
 # 1. unit tests
 if lake env lean --run tests/parser/Tests.lean unit $rounds; then ok "unit tests"; else bad "unit tests"; fi
 
 # 2. command line
 bin=.lake/build/bin/rustspec
+if [ $exe = 1 ]; then
 for f in tests/parser/accept/*.rs tests/parser/rustc/*.rs; do
   if ! "$bin" dump --level surface "$f" > "$work/dump.rs"; then bad "rustspec dump $f"; continue; fi
   "$bin" dump --level surface "$work/dump.rs" | cmp -s - "$work/dump.rs" || bad "dump of the dump differs: $f"
 done
-printf 'fn main() {\n    x += 1;\n}\n' > "$work/reject.rs"
+printf 'fn main() {\n    x ^= 1;\n}\n' > "$work/reject.rs"
 "$bin" run "$work/reject.rs" 2> "$work/reject.err"; st=$?
-if [ $st = 2 ] && grep -q "rejected by parser: .*reject.rs:2:7: compound assignment" "$work/reject.err"
+if [ $st = 2 ] && grep -q "rejected by parser: .*reject.rs:2:7: this compound assignment" "$work/reject.err"
 then ok "command line: a parse error exits with 2"; else bad "command line: exit $st, $(cat "$work/reject.err")"; fi
 "$bin" run --fuel 3 tests/parser/accept/recursion.rs > /dev/null 2>&1; st=$?
 [ $st = 3 ] && ok "command line: out of fuel exits with 3" || bad "command line: out of fuel gave exit $st"
@@ -56,6 +70,9 @@ for lv in surface core drops flat; do
 done
 "$bin" run --level surface tests/parser/accept/drops.rs > /dev/null 2>&1; st=$?
 [ $st = 1 ] || bad "command line: a usage error gave exit $st"
+else
+  echo "SKIP  command line tests (--no-exe)"
+fi
 
 # 3. and 4. rustc
 if ! $RUSTC --version > /dev/null 2>&1; then
@@ -65,22 +82,27 @@ if ! $RUSTC --version > /dev/null 2>&1; then
 fi
 
 # sig SRC PREFIX: write PREFIX.sig, the compile status, exit status and output.
-# The crate name must differ between jobs: rustc names its temporary object
-# files after it, and parallel jobs in one directory would mix them up.
+# Each job has its own crate name and its own output directory: rustc names its
+# temporary files after the crate and puts them next to the output, and
+# parallel jobs sharing those would mix them up.
 sig() {
-  local crate; crate=t_$(basename "$2" | tr -c 'A-Za-z0-9_\n' '_')
+  local crate d; crate=t_$(basename "$2" | tr -c 'A-Za-z0-9_\n' '_'); d="$2.d"
+  rm -rf "$d"; mkdir -p "$d"
   if $RUSTC --edition 2021 -C panic=abort -C overflow-checks=on --cap-lints allow \
-       --crate-name "$crate" "$1" -o "$2.bin" > "$2.log" 2>&1; then
-    { "$2.bin" > "$2.out"; } 2> /dev/null  # also quiet about a panic's abort
+       --crate-name "$crate" "$1" -o "$d/prog" > "$2.log" 2>&1; then
+    { "$d/prog" > "$2.out"; } 2> /dev/null  # also quiet about a panic's abort
     { echo "exit $?"; cat "$2.out"; } > "$2.sig"
-    rm -f "$2.bin"
   else
     echo "compile error" > "$2.sig"
   fi
+  rm -rf "$d"
 }
 export -f sig; export RUSTC
 
 files=(tests/parser/accept/*.rs tests/parser/rustc/*.rs)
+# The work files are named after the file, so no two may share a name.
+dups=$(for f in "${files[@]}"; do basename "$f"; done | sort | uniq -d)
+[ -z "$dups" ] || bad "test files with the same name in accept/ and rustc/: $dups"
 mkdir -p "$work/x" "$work/gen"
 lake env lean --run tests/parser/Tests.lean explicit "$work/x" "${files[@]}" || bad "explicit printing"
 lake env lean --run tests/parser/Tests.lean gen 1 $ngen "$work/gen" || bad "generating programs"
@@ -120,6 +142,7 @@ done
 
 # The whole command line on the programs of accept/: every level prints what
 # the rustc binary prints, and exits the same way.
+if [ $exe = 1 ]; then
 ncli=0; ncli_want=0
 for f in tests/parser/accept/*.rs; do
   n=$(basename "$f" .rs)
@@ -132,6 +155,9 @@ for f in tests/parser/accept/*.rs; do
   done
 done
 [ $ncli = $ncli_want ] && ok "rustspec run agrees with rustc on $((ncli / 3)) programs at all three levels"
+else
+  echo "SKIP  rustspec run against rustc on accept/ (--no-exe)"
+fi
 
 ngood=0
 for ((i = 0; i < ngen; i++)); do
