@@ -1,7 +1,14 @@
 # Guide for workers
 
-Read `docs/milestone-1.md` and all of `RustSpec/Spec/` first (about 1,250 lines). The
-spec files are the only interface between packages.
+Read `docs/milestone-2.md`, then `docs/milestone-1.md`, then all of `RustSpec/Spec/`
+(about 1,950 lines). The spec files are the only interface between packages.
+
+**Phase A of milestone 2:** the proofs in `RustSpec/Proofs/` and `RustSpec/Compile.lean`
+do not build, and the passes do not build until their workers have extended them. Build
+single modules: `lake build RustSpec.Impl.Elab`. The executable needs all passes:
+`lake build rustspec`. Do not touch the proofs in phase A, but write passes so that they
+can be proved: total, structurally recursive functions, close to the rules, no `partial`
+(except in the parser and printer).
 
 ## Where you work
 
@@ -16,7 +23,7 @@ spec files are the only interface between packages.
   export GIT_AUTHOR_NAME="$(git log -1 --format=%an)" GIT_AUTHOR_EMAIL="$(git log -1 --format=%ae)"
   export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME" GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
   ```
-- The local disk has under 7 GB free and is shared. Keep temporary files small and delete
+- The local disk has about 40 GB free and is shared. Keep temporary files small and delete
   them. Never write to `/tmp`. Other people use this machine: at most 8 parallel jobs.
 - Every Lean process takes 3 to 4 seconds to start (network disk). Prefer a few larger
   files to many small ones. Check one file with `lake env lean FILE`.

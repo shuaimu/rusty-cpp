@@ -4,7 +4,7 @@ import RustSpec.Spec.Flat
 /-!
 # What milestone 1 proves
 
-SPEC FILE. Frozen: see docs/milestone-1.md, "Changing the spec".
+SPEC FILE. Frozen: see "Changing the spec" in docs/milestone-1.md.
 
 Each statement takes the compiler pass as a parameter, so it cannot depend on how
 the pass works. `RustSpec/Proofs/` and `RustSpec/Compile.lean` prove each one for the

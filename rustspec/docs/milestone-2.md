@@ -1,0 +1,78 @@
+# Milestone 2: loops and enums
+
+Adds enums, `match`, loops and early exits to the language of milestone 1
+(`milestone-1.md`), with the same guarantees: the nine statements in
+`Spec/Statements.lean` keep their wording and must be proved again for the larger
+language. The reference is the same rustc with the same flags.
+
+## The subset grows by
+
+- **Enums** with unit and tuple variants, also recursive through `Box`.
+- **`match`** on enums and integers; `if let` and `while let`. Patterns are `_`, integer
+  literals, and one variant whose fields are variables (also `mut x`) or `_`.
+- **`loop`, `while`, `for x in a..b`**, `break`, `continue`, `return`.
+- **Moving out of a box**: `*x`, which uses up the whole variable `x`.
+- `+=` `-=` `*=` `/=` `%=` on integers. (Loops are awkward without them.)
+
+**Still out, and must be rejected:** references, generics, traits other than `Drop`,
+closures, tuples, casts, modules, `Option` and other library types; `impl Drop` for an
+enum; struct variants `V { x: T }`; `derive`; `use E::*`; nested patterns, guards, `|`,
+ranges and `@` in patterns, `bool` patterns, a plain variable as a pattern, struct
+patterns, `let else`, `if let` chains; labels; `break` with a value; `a..=b` and all other
+iterators; moving out of a struct field.
+
+## Assumptions made without asking (Shuai: please confirm or correct)
+
+1. `return`, `*x` on boxes, and `+=` are included although only loops and enums were
+   agreed. `return` works like `break`; without `*x` no function could walk down a list.
+2. **An arm takes all or nothing.** In `match e { E::B(x, _) => .. }`, Rust moves one field
+   out and leaves the other in `e` until `e` goes out of scope. We reject an arm that
+   moves some fields but leaves a field behind that is not `Copy`.
+3. **A `match` on a temporary** (`match f() { .. }`) must not leave such a field behind at
+   all. In Rust the rest of a temporary is dropped at the end of the whole *statement*.
+4. **No early exit out of an operand, argument or field initializer**, as in
+   `f(a, return)`. Rust then drops the arguments that are already computed.
+5. A loop may go around at most as often as there is fuel (default 100,000); after that a
+   run is reported as out of fuel, not as finished.
+6. Inference still goes left to right, with one exception: in `0..n`, the `0` gets the type
+   of `n`.
+
+## How it is defined
+
+- **Early exits** are a new outcome of running code, `Out.exit`, next to a normal result
+  and a panic. `M.ensure` runs the end of a scope in both cases. `M.catchReturn` and
+  `M.rounds` stop an exit; `M.noExit` forbids one.
+- **Loops** use `Handlers.rounds`: at most as many rounds as there is fuel. All languages
+  keep loops and `match` as structured code, so "same fuel, same observation" still holds.
+- **The type `never`** belongs to expressions that do not finish. Core makes it explicit
+  where one stands for a value of another type (`coerce`), so types stay unique.
+- **Move checking in loops**: the rule asks for a set `L` of variables that hold a value at
+  the start of every round. The checker has to find the largest one.
+- **Drops**: an early exit has to clean up every scope it leaves *before* it exits. The
+  Drops interpreter is stuck if a scope ends with something left to drop.
+
+## Phases
+
+Milestone 1 found its spec mistakes after the proofs were written. So this time:
+
+- **Phase A: the spec against rustc, without proofs.** The passes are written and tested,
+  the generators learn the new features, and an independent reviewer checks every rule.
+  Ends when 5,000 generated programs agree and the review finds nothing new. The spec can
+  still change. The proofs of milestone 1 do not build during this phase.
+- **Phase B: proofs.** The spec is frozen again, as in milestone 1. One worker per pass.
+- **Done** when `scripts/gate.sh` passes on a clean checkout, with every check of milestone 1
+  at the same amounts, plus planted bugs for the new features.
+
+## Work packages
+
+| | Package | Phase A | Phase B |
+|---|---|---|---|
+| P1 | Parser, printer, command line | `Impl/Parser`, `Print`, `Driver`, `tests/parser` | |
+| P2 | Elaborator | `Impl/Elab` | `elabCorrect` |
+| P3 | Checker | `Impl/Check` | `checkSound`, `checkComplete` |
+| P4 | Safety | | `safety`, `fuelMono` |
+| P5 | Writing out the drops | `Impl/LowerDrops` | `dropsCorrect` |
+| P6 | Flattening | `Impl/Flatten` | `flatCorrect` |
+| P7 | Testing against rustc | `difftest/`, `tests/ok`, `reject`, `unsupported` | planted bugs |
+| P8 | Spec review | `docs/spec-review-2.md` | statements |
+| C | Coordinator | spec, merging | `compilerCorrect`, `compilerComplete`, gate |

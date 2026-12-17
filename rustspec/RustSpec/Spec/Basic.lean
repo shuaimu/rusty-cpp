@@ -1,7 +1,7 @@
 /-!
 # Shared definitions: types, values, outcomes
 
-SPEC FILE. Frozen: see docs/milestone-1.md, "Changing the spec".
+SPEC FILE. Frozen: see "Changing the spec" in docs/milestone-1.md.
 
 All the languages of milestone 1 (Core, Drops, Flat) share these values, the
 same trace of printed events, and the same fuel discipline.
@@ -9,8 +9,9 @@ same trace of printed events, and the same fuel discipline.
 **Fuel** makes every run finish, so that a program that never ends still has a
 meaning. It limits how deeply calls and drops *nest*, not how many there are: a
 hundred calls in a row need no more fuel than one. A program that recurses forever
-runs out at every fuel; any other program finishes at some fuel. All languages use
-fuel at the same points, which is what lets the correctness theorems say "same
+runs out at every fuel; any other program finishes at some fuel. A loop may go around
+at most as many times as there is fuel where it runs. All languages use fuel at the same
+points, which is what lets the correctness theorems say "same
 fuel, same observation".
 
 ## How to read the Lean in these files
@@ -47,17 +48,20 @@ def signed : IntTy → Bool
 def inRange (t : IntTy) (i : Int) : Bool := t.min ≤ i && i ≤ t.max
 end IntTy
 
-/-- Types. A struct is named by its index in the program's struct list. -/
+/-- Types. A struct or enum is named by its index in the program's list of them.
+`never` is Rust's `!`, the type of an expression that does not finish normally, such as
+`return`. It has no values. -/
 inductive Ty
   | int (t : IntTy) | bool | unit
-  | struct (sid : Nat)
+  | struct (sid : Nat) | enum (eid : Nat)
   | box (t : Ty)
+  | never
 deriving Repr, DecidableEq, Inhabited
 
 /-- `Copy` types: reading them leaves the source usable. Everything else moves. -/
 def Ty.isCopy : Ty → Bool
   | .int _ | .bool | .unit => true
-  | .struct _ | .box _ => false
+  | .struct _ | .enum _ | .box _ | .never => false
 
 /-! ## Values -/
 
@@ -68,13 +72,14 @@ inductive Val
   | bool (b : Bool)
   | unit
   | struct (sid : Nat) (fields : List Val)
+  | enum (eid : Nat) (variant : Nat) (fields : List Val)
   | box (v : Val)
   | hole
 deriving Repr, BEq, Inhabited
 
 /-- Does forgetting this value without dropping it leak something? -/
 def Val.needsDrop : Val → Bool
-  | .struct _ _ | .box _ => true
+  | .struct _ _ | .enum _ _ _ | .box _ => true
   | _ => false
 
 def Val.isCopy : Val → Bool
@@ -125,15 +130,32 @@ def Res.obs : Res α → Obs
   | .ok _ tr => .done tr | .panic tr => .panic tr
   | .timeout tr => .timeout tr | .stuck => .stuck
 
+/-- The ways to leave a piece of code early without ending the program. -/
+inductive Exit
+  | brk | cont
+  | ret (v : Val)
+deriving Repr, Inhabited
+
+/-- What running a piece of code inside a function gives. Unlike a panic, an `exit` keeps
+the frame `s`, because the scopes it leaves still have to drop their variables. -/
+inductive Out (σ α : Type) where
+  | ok (r : α × σ) (tr : Trace)
+  | exit (x : Exit) (s : σ) (tr : Trace)
+  | panic (tr : Trace)
+  | timeout (tr : Trace)
+  | stuck
+
 /-- A computation over a frame of type `σ` that can print, panic, run out of
-fuel, or get stuck. -/
-def M (σ α : Type) := σ → Trace → Res (α × σ)
+fuel, get stuck, or be left early. -/
+def M (σ α : Type) := σ → Trace → Out σ α
 
 namespace M
 def pure (a : α) : M σ α := fun s tr => .ok (a, s) tr
+/-- First `m`, then `f` with its result. Anything but a normal result skips `f`. -/
 def bind (m : M σ α) (f : α → M σ β) : M σ β := fun s tr =>
   match m s tr with
   | .ok (a, s') tr' => f a s' tr'
+  | .exit x s' tr' => .exit x s' tr'
   | .panic tr' => .panic tr'
   | .timeout tr' => .timeout tr'
   | .stuck => .stuck
@@ -141,6 +163,8 @@ instance : Monad (M σ) where pure := pure; bind := bind
 
 def stuck : M σ α := fun _ _ => .stuck
 def panic : M σ α := fun _ tr => .panic tr
+def timeout : M σ α := fun _ tr => .timeout tr
+def exit (x : Exit) : M σ α := fun s tr => .exit x s tr
 def get : M σ σ := fun s tr => .ok (s, s) tr
 def put (s : σ) : M σ Unit := fun _ tr => .ok ((), s) tr
 def emit (e : Event) : M σ Unit := fun s tr => .ok ((), s) (e :: tr)
@@ -151,13 +175,43 @@ def lift (f : Trace → Res α) : M σ α := fun s tr =>
   | .panic tr' => .panic tr'
   | .timeout tr' => .timeout tr'
   | .stuck => .stuck
-/-- Run in a fresh frame and forget it. -/
+/-- Run in a fresh frame and forget it. No exit may be left over. -/
 def runIn (m : M σ α) (s : σ) : Trace → Res α := fun tr =>
   match m s tr with
   | .ok (a, _) tr' => .ok a tr'
+  | .exit _ _ _ => .stuck
   | .panic tr' => .panic tr'
   | .timeout tr' => .timeout tr'
   | .stuck => .stuck
+
+/-- Run `m`, then `cleanup`, also if `m` is left early (and then go on leaving). This is
+how the end of a scope works. -/
+def ensure (m : M σ α) (cleanup : M σ Unit) : M σ α := fun s tr =>
+  match m s tr with
+  | .ok (a, s') tr' => (bind cleanup fun _ => pure a) s' tr'
+  | .exit x s' tr' => (bind cleanup fun _ => exit x) s' tr'
+  | r => r
+
+/-- A function body: `return v` gives the result `v`. -/
+def catchReturn (m : M σ Val) : M σ Val := fun s tr =>
+  match m s tr with
+  | .exit (.ret v) s' tr' => .ok (v, s') tr'
+  | r => r
+
+/-- Code that may not be left early, because other values that are already computed are
+waiting for it, as in `f(a, return)`. The typing rules exclude such programs. -/
+def noExit (m : M σ α) : M σ α := fun s tr =>
+  match m s tr with
+  | .exit _ _ _ => .stuck
+  | r => r
+
+/-- Run `body` again and again, until it breaks out, at most `n` times. -/
+def rounds (body : M σ Unit) : Nat → M σ Unit
+  | 0 => timeout
+  | n + 1 => fun s tr => match body s tr with
+    | .ok (_, s') tr' | .exit .cont s' tr' => rounds body n s' tr'
+    | .exit .brk s' tr' => .ok ((), s') tr'
+    | r => r
 end M
 
 /-! ## Operators -/
@@ -249,6 +303,16 @@ def buildStruct (sid : Nat) (order : List Nat) (vs : List Val) : M σ Val :=
     | none => M.stuck
   else M.stuck
 
+/-- The value of a loop body or of a statement that must give `()`. -/
+def expectUnit : Val → M σ Unit
+  | .unit => pure ()
+  | _ => M.stuck
+
+/-- The content of a box that is taken apart. -/
+def unbox : Val → M σ Val
+  | .box v => pure v
+  | _ => M.stuck
+
 /-! ## Calls and drops
 
 Everything that uses fuel goes through `Handlers`, which each language builds by
@@ -257,12 +321,15 @@ recursion on fuel. The evaluators themselves are structurally recursive. -/
 structure Handlers where
   call : Nat → List Val → Trace → Res Val
   drop : Val → Trace → Res Unit
+  /-- How often a loop may go around. -/
+  rounds : Nat
 
 def Handlers.outOfFuel : Handlers where
   call _ _ tr := .timeout tr
   drop v tr := match v with
     | .hole => .stuck
     | v => if v.isCopy then .ok () tr else .timeout tr
+  rounds := 0
 
 def dropAll (H : Handlers) : List Val → Trace → Res Unit
   | [], tr => .ok () tr
@@ -273,13 +340,15 @@ def dropAll (H : Handlers) : List Val → Trace → Res Unit
     | .stuck => .stuck
 
 /-- Dropping a value: first the type's own `Drop::drop`, which may change the
-fields, then the fields in declaration order. A box drops its content.
+fields, then the fields in declaration order. An enum drops the fields of its variant in
+order, and a box its content.
 `impl sid` runs the `Drop` impl of struct `sid`, if it has one, and returns the
 final `self`. -/
 def dropGlue (H : Handlers) (impl : Nat → Option (Val → Trace → Res Val)) :
     Val → Trace → Res Unit
   | .int _ _, tr | .bool _, tr | .unit, tr => .ok () tr
   | .box v, tr => H.drop v tr
+  | .enum _ _ fs, tr => dropAll H fs tr
   | .struct sid fs, tr => match impl sid with
     | none => dropAll H fs tr
     | some run => match run (.struct sid fs) tr with
