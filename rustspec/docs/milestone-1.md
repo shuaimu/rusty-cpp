@@ -128,8 +128,8 @@ variables in declaration order. It must catch every one.
 5. Every hand-written test passes, including those of the parser and the spec review; at least 5,000 generated valid programs agree with
    rustc, 2,000 broken ones are treated soundly, and all seeded bugs are caught.
 
-**Result (2026-12-16): passed** on a clean checkout of `3b2d6bba`, in 13 minutes. In
-addition, 5,000 valid and 3,000 broken programs from a seed not used before
+**Result (2026-12-16): passed** on a clean checkout of `d6af3450`. In
+addition, at `3b2d6bba`, 5,000 valid and 3,000 broken programs from a seed not used before
 (`--seed 20261216`): no disagreement with rustc.
 
 ## Stretch goals, only after the gate passes
