@@ -49,7 +49,7 @@ def showObs : Obs → String
   | .timeout tr => "TIMEOUT  out: " ++ " ".intercalate ((tr.reverse.map evText))
   | .stuck => "STUCK"
 def runP (P : Program) : String := showObs (Core.run 1000 P)
-def prog (structs : List StructDef) (fns : List FnDef) (main : Nat) : Program := ⟨structs, fns, main⟩
+def prog (structs : List StructDef) (fns : List FnDef) (main : Nat) : Program := ⟨structs, [], fns, main⟩
 def mainOnly (structs : List StructDef) (body : Expr) : Program := prog structs [⟨[], .unit, body⟩] 0
 
 /-! ## Evaluation order -/

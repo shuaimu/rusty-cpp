@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# The definition of done for milestone 1. See docs/milestone-1.md.
+# The definition of done for every milestone. See docs/milestone-1.md and milestone-2.md.
 #   scripts/gate.sh          everything
 #   scripts/gate.sh --quick  skip the large test run
 set -uo pipefail
@@ -31,10 +31,12 @@ other=$(tr '\n' ' ' <<< "$out" | grep -oE 'depends on axioms: \[[^]]*\]' | grep 
 [ "$n_ax" = 9 ] && [ -z "$other" ] && ok "only standard axioms" || bad "axioms: $n_ax of 9 reported; unexpected: $other"
 
 bad_tests=
-for t in tests/*.lean docs/spec-review/*.lean; do
+for t in tests/*.lean docs/spec-review/*.lean docs/spec-review-2/*.lean; do
   lake env lean "$t" > "$log" 2>&1 || { bad_tests="$bad_tests $t"; tail -5 "$log"; }
 done
-[ -z "$bad_tests" ] && ok "Lean tests and the spec review's checks" || bad "failing:$bad_tests"
+[ -z "$bad_tests" ] && ok "Lean tests and the Lean checks of both spec reviews" || bad "failing:$bad_tests"
+
+if out=$(docs/spec-review-2/check.sh 2>&1); then ok "spec review against rustc: $out"; else bad "spec review against rustc"; tail -10 <<< "$out"; fi
 
 if bash tests/parser/run.sh > "$log" 2>&1; then ok "parser tests"; else bad "parser tests"; tail -20 "$log"; fi
 

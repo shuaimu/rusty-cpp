@@ -14,11 +14,11 @@ example : Statements.CompilerCorrect (fun _ => none) := by
 and is well formed. -/
 example : ¬ Statements.CompilerComplete (fun _ => none) := by
   intro h
-  have e : Surface.ElabProg [.fn "main" [] .unit .nil] ⟨[], [⟨[], .unit, .unit⟩], 0⟩ := by
-    refine ⟨⟨⟨[], [⟨"main", [], .unit⟩]⟩, rfl, rfl, ?_, ?_, rfl, ⟨_, rfl, rfl, rfl⟩⟩⟩
+  have e : Surface.ElabProg [.fn "main" [] .unit .nil] ⟨[], [], [⟨[], .unit, .unit⟩], 0⟩ := by
+    refine ⟨⟨⟨[], [], [⟨"main", [], .unit⟩]⟩, rfl, rfl, ?_, rfl, ?_, rfl, ⟨_, rfl, rfl, rfl⟩⟩⟩
     · intro i d c hd; simp at hd
-    · exact .cons (Surface.ElabFn.mk (Ts := []) rfl rfl (by simp) .nil) .nil
-  have w : Core.WTProgram ⟨[], [⟨[], .unit, .unit⟩], 0⟩ := by
+    · exact .cons (Surface.ElabFn.mk (Ts := []) rfl rfl (by simp) .nil rfl) .nil
+  have w : Core.WTProgram ⟨[], [], [⟨[], .unit, .unit⟩], 0⟩ := by
     refine ⟨?_, ?_, ⟨_, rfl, rfl, rfl⟩⟩
     · intro d hd; simp at hd; subst hd; exact ⟨⟨_, .unit⟩⟩
     · intro sid d b hd; simp at hd

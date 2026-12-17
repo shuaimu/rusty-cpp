@@ -62,7 +62,7 @@ def shellD : Drops.Program :=
 `let x: i32 = E {};` with `E: Drop` printing 42 is ill-typed, but `Core.run` is not
 stuck, so `DropsCorrect` requires the lowering to drop it, whatever `letE` says. -/
 def illTyped : Core.Program :=
-  ⟨[⟨[], some (.seq (.print (.int .i32 42)) .unit)⟩],
+  ⟨[⟨[], some (.seq (.print (.int .i32 42)) .unit)⟩], [],
    [⟨[], .unit, .letE 0 (.int .i32) (.mkStruct 0 [] .nil) .unit⟩], 0⟩
 #guard Core.run 5 illTyped == .done [.int 42]
 #guard !checkProgram illTyped

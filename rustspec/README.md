@@ -11,6 +11,10 @@ Surface is the program as written. Core makes every type, copy and move explicit
 also writes out every drop, with flags for conditional moves. Flat is a simple
 three-address form. There is no C++ output yet.
 
+The language so far: integers, `bool`, structs, enums, `Box`, `Drop`, functions, `if`,
+`match`, loops, and `break`, `continue` and `return`. Nothing is borrowed yet: there are no
+references. `docs/milestone-2.md` lists what is missing and where we are stricter than Rust.
+
 ## Use
 
 Needs [elan](https://github.com/leanprover/elan); it picks the Lean version from
@@ -33,9 +37,10 @@ Exit 4 means undefined behaviour; the theorems say that this cannot happen.
 | `RustSpec/Compile.lean` | The theorem about `compile` |
 | `RustSpec/Proofs/` | The proofs |
 | `difftest/`, `tests/` | Comparison with rustc, and hand-written cases |
-| `docs/milestone-1.md` | The plan, the supported subset, and what has to be trusted |
+| `docs/milestone-1.md`, `milestone-2.md` | The plans, the supported subset, and what has to be trusted |
+| `docs/roadmap.md` | What could come next, and what real crates need |
 | `docs/spec-changes.md` | Every change to the spec, and why |
-| `docs/spec-review.md` | The independent review of the spec |
+| `docs/spec-review.md`, `spec-review-2.md` | The independent reviews of the spec |
 
 ## Checks
 

@@ -21,16 +21,16 @@ def letPrint (x : String) : SProgram := [.fn "main" [] .unit
   (.letS false x none (.int false 1 none) (.stmt true (.print (.place (.var x))) .nil))]
 
 def letPrintCore : Core.Program :=
-  ⟨[], [⟨[], .unit, .letE 0 (.int .i32) (.int .i32 1) (.seq (.print (.copy ⟨0, []⟩)) .unit)⟩], 0⟩
+  ⟨[], [], [⟨[], .unit, .letE 0 (.int .i32) (.int .i32 1) (.seq (.print (.copy ⟨0, []⟩)) .unit)⟩], 0⟩
 
-def G0 : Globals := ⟨[], [⟨"main", [], .unit⟩]⟩
+def G0 : Globals := ⟨[], [], [⟨"main", [], .unit⟩]⟩
 
 theorem letPrint_elab (x : String) (hx : x ∉ notVariables) : ElabProg (letPrint x) letPrintCore := by
-  refine ⟨⟨G0, rfl, rfl, ?_, ?_, rfl, ⟨_, rfl, rfl, rfl⟩⟩⟩
+  refine ⟨⟨G0, rfl, rfl, ?_, rfl, ?_, rfl, ⟨_, rfl, rfl, rfl⟩⟩⟩
   · intro i d c hd; simp [G0] at hd
   · refine .cons ?_ .nil
-    refine ElabFn.mk (Ts := []) rfl rfl (by simp) ?_
-    refine ElabB.letS hx (.int rfl rfl (by simp)) ?_
+    refine ElabFn.mk (Ts := []) (T := .unit) rfl rfl (by simp) ?_ rfl
+    refine ElabB.letS hx (.int rfl rfl) (by simp) ?_
     refine ElabB.stmt (.print (.copy (.var (v := ⟨x, 0, .int .i32, false⟩) ?_) rfl) (.inr ⟨_, rfl⟩)) .nil
     all_goals simp [Locals.find, Locals.push, paramLocals]
 
@@ -56,7 +56,7 @@ change 2 it needs `SExpr.isBlockLike`, and the program is rejected. -/
 def noSemi : SProgram := [.fn "main" [] .unit
   (.stmt false (.print (.int false 1 none)) (.stmt false (.print (.int false 2 none)) .nil))]
 def noSemiCore : Core.Program :=
-  ⟨[], [⟨[], .unit, .seq (.print (.int .i32 1)) (.seq (.print (.int .i32 2)) .unit)⟩], 0⟩
+  ⟨[], [], [⟨[], .unit, .seq (.print (.int .i32 1)) (.seq (.print (.int .i32 2)) .unit)⟩], 0⟩
 #guard (elaborate noSemi).isNone
 -- An `if` without `;` is still accepted: `if true { println!("{}", 1) } println!("{}", 2);`
 #guard (elaborate [.fn "main" [] .unit (.stmt false
