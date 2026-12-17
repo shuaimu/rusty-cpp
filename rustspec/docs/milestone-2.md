@@ -53,7 +53,9 @@ iterators; moving out of a struct field.
      moved out;
    - an integer `match` without `_`, even if it lists every value; an arm that can never be
      reached, because it repeats another or follows `_`;
-   - enums without variants, and variants with empty parentheses, `V()`.
+   - enums without variants, and variants with empty parentheses, `V()`;
+   - a struct or enum named like a type of the standard library, such as `struct String`
+     (from milestone 1, `spec-review.md`).
 
 ## How it is defined
 

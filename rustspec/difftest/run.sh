@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Test rustspec against rustc: everything, at the amounts of milestone 1's
-# "Definition of done".
+# "Definition of done", which milestone 2 keeps.
 #
 #   difftest/run.sh            hand-written cases, 5000 generated programs,
 #                              2000 broken ones, every seeded bug
@@ -10,7 +10,8 @@
 # The engine is the rustspec executable (.lake/build/bin/rustspec, or
 # $RUSTSPEC). If it is missing, this fails; it never falls back. To test
 # something else, say so:
-#   --lean      the real passes through difftest/lean/Driver.lean
+#   --lean      the real passes through difftest/lean/Driver.lean (milestone 1 programs
+#               only: it does not know enums, match and loops)
 #   --standin   the Python transcription of the spec (difftest/standin)
 #
 # Exit status 0 only if every part passes. Failures are shrunk and saved to
