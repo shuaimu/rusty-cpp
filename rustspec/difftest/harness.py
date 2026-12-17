@@ -613,10 +613,11 @@ def report(a, done, failed, elapsed, saved):
                   '%d run a Drop impl (%.0f%%); %d lines of output in all' % (
                       len(panics), pc(panics), len(condm), pc(condm), len(drops), pc(drops), lines))
             print('             binary overflowed its stack (exit 134 too, never counted as a panic): %d' % len(sov))
-            keys = ['shadow', 'reassign_moved', 'reassign_live', 'field_assign', 'deref_assign', 'drop_change',
-                    'recursion', 'moved_out_of_block', 'fields_out_of_order', 'droppable_args', 'div', 'edge']
-            print('             programs with: ' + ', '.join(
-                '%s %d' % (k, sum(1 for c in cmp_ if c.info.get(k))) for k in keys))
+            keys = list(gen.Gen(0).stats) + ['edge']
+            parts = ['%s %d%%' % (k, round(pc([c for c in cmp_ if c.info.get(k)]))) for k in keys]
+            print('             programs with (share of the compared):')
+            for i in range(0, len(parts), 8):
+                print('               ' + ', '.join(parts[i:i + 8]))
         if rej:
             print('             rejected by rustc: ' + ' '.join(c.name for c in rej[:20]))
             for c in rej[:3]:

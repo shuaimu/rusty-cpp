@@ -67,12 +67,13 @@ def I(t):
 
 
 class Var:
-    __slots__ = ('name', 'ty', 'mut', 'init', 'is_self', 'counter', 'locked', 'frozen')
+    __slots__ = ('name', 'ty', 'mut', 'init', 'is_self', 'counter', 'locked', 'frozen', 'dmoved')
 
     def __init__(self, name, ty, mut, init=True, is_self=False, counter=False):
         self.name, self.ty, self.mut, self.init = name, ty, mut, init
         self.is_self, self.counter, self.locked = is_self, counter, False
         self.frozen = False     # neither moved nor assigned (a loop depends on it)
+        self.dmoved = False     # moved since the last `return`, `break` or `continue`
 
 
 class Fn:
@@ -222,27 +223,57 @@ class Gen:
                 return v
         return None
 
+    # Two views of which variables hold a value. `init` is what generated code
+    # may use: in dead code, nothing moved before or after the exit. The spec's
+    # view (milestone-2.md item 7): after `return`, `break` or `continue` every
+    # variable counts as holding a value, minus those moved since (`dmoved`);
+    # rustc's view: dead code does not count. After branches, a variable is
+    # usable if it is in the spec's view of every branch; that is also enough
+    # for rustc, which looks only at the branches that finish.
     def snapshot(self):
-        return ([v.init for v in self.env], self.dead)
+        return ([v.init for v in self.env], self.dead, [v.dmoved for v in self.env])
 
     def restore(self, snap):
-        for v, s in zip(self.env, snap[0]):
-            v.init = s
+        for v, s, m in zip(self.env, snap[0], snap[2]):
+            v.init, v.dmoved = s, m
         self.dead = snap[1]
 
-    def merge(self, snaps, before=None):
-        """After branches: usable only if usable after every branch that
-        finishes; dead if none finishes."""
+    @staticmethod
+    def spec_view(snap, i):
+        return (not snap[2][i]) if snap[1] else snap[0][i]
+
+    def join(self, snaps):
+        """The state after code that ends in any of snaps."""
         live = [s for s in snaps if not s[1]]
-        use = live if live else snaps + ([before] if before is not None else [])
+        for i, v in enumerate(self.env):
+            ss = [s for s in snaps if i < len(s[0])]
+            if not ss:
+                continue
+            if live:
+                v.init, v.dmoved = all(self.spec_view(s, i) for s in ss), False
+            else:
+                v.init, v.dmoved = all(s[0][i] for s in ss), any(s[2][i] for s in ss)
+        self.dead = not live
+
+    def move_var(self, v):
+        v.init = False
+        if self.dead:
+            v.dmoved = True
+
+    def assign_var(self, v):
+        v.init, v.dmoved = True, False
+
+    def merge(self, snaps, before=None):
+        """After branches: usable only if usable after every branch, also one
+        that does not finish (rustc looks only at those that finish, the spec
+        also at moves made after `return`, `break` or `continue`, see
+        milestone-2.md item 7); dead if no branch finishes."""
+        live = [s for s in snaps if not s[1]]
         moved = False
         for i, v in enumerate(self.env):
-            vals = [s[0][i] for s in use if i < len(s[0])]
-            new = all(vals) if vals else v.init
             if len(set(s[0][i] for s in live if i < len(s[0]))) > 1 and not is_copy(v.ty):
                 moved = True
-            v.init = new
-        self.dead = not live
+        self.join(snaps)
         if moved:
             self.stats['cond_move'] += 1
 
@@ -408,7 +439,8 @@ class Gen:
             self.add_cost(f.cost)
             args = []
             rest = f.params
-            if f.rec:
+            if f.rec or (f.special and f.special[0] in ('list_build', 'tree_build')):
+                # a small size: the recursion depth, the length of a list, the height of a tree
                 args.append(N('int', False, self.rng.randint(0, MAXN), None if self.chance(0.7) else 'u8'))
                 rest = f.params[1:]
         ndrop = 0
@@ -444,15 +476,20 @@ class Gen:
         self.stats['never_branch'] += 1
         return self.exit_node(k)
 
+    def diverge(self):
+        self.dead = True
+        for v in self.env:
+            v.dmoved = False
+
     def exit_node(self, k):
         if k == 'break':
             self.stats['break'] += 1
             self.loop_frame.breaks.append(self.snapshot())
-            self.dead = True
+            self.diverge()
             return N('break')
         if k == 'continue':
             self.stats['continue'] += 1
-            self.dead = True
+            self.diverge()
             return N('continue')
         self.stats['return'] += 1
         if self.in_drop is not None:
@@ -463,11 +500,16 @@ class Gen:
             c = self.save_ctl()
             e = self.expr(self.cur_ret, True, 1)
             self.set_ctl(c)
-        self.dead = True
+        self.diverge()
         return N('return', e)
 
     def live_snapshot(self):
         return self.snapshot()
+
+    def round_start(self, entry, L):
+        """The state at the start of a round, as a snapshot."""
+        n = len(entry[0])
+        return ([i and v in L for v, i in zip(self.env, entry[0])], entry[1], [v not in L for v in self.env[:n]])
 
     def cont_ready(self, fr):
         return all(v.init for v in fr.L)
@@ -629,13 +671,13 @@ class Gen:
                 return N('box', inner)
         if c == 'move':
             v = self.pick(movable)
-            v.init = False
+            self.move_var(v)
             if self.frames:
                 self.stats['move_in_loop'] += 1
             return N('place', N('var', v.name))
         if c == 'unbox':
             v, n = self.pick(unbox)
-            v.init = False
+            self.move_var(v)
             self.stats['unbox'] += 1
             p = N('var', v.name)
             for _ in range(n):
@@ -751,7 +793,7 @@ class Gen:
         inner = [v for v in self.env[mark:] if v.init and v.ty == t and v in self.visible()]
         if inner and self.chance(0.85) and not self.dead:
             v = self.pick(inner)
-            v.init = False
+            self.move_var(v)
             tail = N('place', N('var', v.name))
             self.stats['moved_out_of_block'] += 1
         else:
@@ -835,7 +877,10 @@ class Gen:
         """A `match` whose arms give a value of type t."""
         en = None
         opts = self.scrut_options()
-        kind = self.wpick([(4 if opts else 0, 'place'), (3 if self.enums else 0, 'value')])
+        ens = [e for e in self.enums if self.can_construct(e.name)]
+        if not opts and not ens:
+            return self.if_expr(t, known, d, need)
+        kind = self.wpick([(4 if opts else 0, 'place'), (3 if ens else 0, 'value')])
         self.stats['match'] += 1
         if kind == 'place':
             _, p, pt, v, movable, unbox = self.pick(opts)
@@ -851,13 +896,11 @@ class Gen:
                     arms_plan = self.plan_arms(en, 'fixed')
                 else:
                     self.stats['match_unbox'] += 1
-                    v.init = False          # the box is moved out before any arm
+                    self.move_var(v)          # the box is moved out before any arm
             scrut_e = N('place', p)
             scrut_var = v if mode == 'place' else None
         else:
-            en = self.pick([e for e in self.enums if self.can_construct(e.name)] or self.enums)
-            if not self.can_construct(en.name):
-                return self.int_lit(t[1], known) if t[0] == 'int' else self.fresh_value(t)
+            en = self.pick(ens)
             self.stats['match_value'] += 1
             scrut_e = self.expr(en.self_ty(), False, d - 1)
             if scrut_e.k in ('if', 'match', 'block') and self.chance(0.5):
@@ -906,8 +949,12 @@ class Gen:
             if takes and any(x is None and not is_copy(ft) for (m, x), ft in zip(bs, fts)):
                 # an arm that moves has to bind every field that is not Copy
                 if mode == 'owned':
-                    bs = [(m, x) if (x is not None or is_copy(ft)) else (False, self.unique_name(bs))
-                          for (m, x), ft in zip(bs, fts)]
+                    bs2 = []
+                    for (m, x), ft in zip(bs, fts):
+                        if x is None and not is_copy(ft):
+                            m, x = False, self.unique_name(bs + bs2)
+                        bs2.append((m, x))
+                    bs = bs2
                 else:
                     bs = [(m, x) if is_copy(ft) else (False, None) for (m, x), ft in zip(bs, fts)]
             moves = any(x is not None and not is_copy(ft) for (m, x), ft in zip(bs, fts))
@@ -981,7 +1028,7 @@ class Gen:
             else:
                 vn, fts = en.variants[k]
                 if moves and scrut_var is not None:
-                    scrut_var.init = False
+                    self.move_var(scrut_var)
                 for (m, x), ft in zip(bs, fts):
                     if x is not None:
                         self.env.append(Var(x, ft, m))
@@ -1035,12 +1082,10 @@ class Gen:
     def iflet_expr(self, t, known, d, need=True):
         """`if let P = s { .. } else { .. }`, a match with two arms."""
         opts = self.scrut_options()
-        self.stats['if_let'] += 1
         if opts and self.chance(0.6):
             _, p, pt, v, movable, unbox = self.pick(opts)
             en = self.def_of(pt)
             mode = 'movable' if movable else 'fixed'
-            scrut_e = N('place', p)
             scrut_var = v
         else:
             ens = [e for e in self.enums if self.can_construct(e.name)]
@@ -1048,10 +1093,8 @@ class Gen:
                 return self.if_expr(t, known, d, need)
             en = self.pick(ens)
             mode = 'owned'
-            scrut_e = self.expr(en.self_ty(), False, d - 1)
             scrut_var = None
-            if scrut_e.k in ('if', 'match', 'block'):
-                scrut_e.paren = True
+        # decide the pattern before generating anything
         plan = self.plan_arms(en, mode)
         first = [x for x in plan if x[0] is not None]
         if not first:
@@ -1061,12 +1104,19 @@ class Gen:
         if mode == 'owned':
             if not all(all(is_copy(ft) for ft in en.variants[j][1]) for j in range(len(en.variants)) if j != k):
                 return self.if_expr(t, known, d, need)
+        self.stats['if_let'] += 1
+        if mode == 'owned':
+            scrut_e = self.expr(en.self_ty(), False, d - 1)
+            if scrut_e.k in ('if', 'match', 'block'):
+                scrut_e.paren = True
+        else:
+            scrut_e = N('place', p)
         before = self.snapshot()
         must = self.rng.randint(0, 1) if need else -1
         mark = len(self.env)
         vn, fts = en.variants[k]
         if moves and scrut_var is not None:
-            scrut_var.init = False
+            self.move_var(scrut_var)
         for (m, x), ft in zip(bs, fts):
             if x is not None:
                 self.env.append(Var(x, ft, m))
@@ -1146,7 +1196,7 @@ class Gen:
         movable = self.movable(t)
         if movable and not is_copy(t) and self.chance(0.3):
             v = self.pick(movable)
-            v.init = False
+            self.move_var(v)
             if self.frames:
                 self.stats['move_in_loop'] += 1
             e = N('place', N('var', v.name))
@@ -1187,7 +1237,7 @@ class Gen:
             if not is_copy(t):
                 self.stats['reassign_moved' if not v.init else 'reassign_live'] += 1
             e = self.expr(t, True, d, need=False)
-            v.init = True
+            self.assign_var(v)
         else:
             if not is_copy(v.ty):
                 if any(x.k == 'deref' for x in self.place_nodes(p)):
@@ -1237,7 +1287,7 @@ class Gen:
 
     def consume_stmt(self, v, d):
         """A statement that moves variable v."""
-        v.init = False
+        self.move_var(v)
         if self.frames:
             self.stats['move_in_loop'] += 1
         e = N('place', N('var', v.name))
@@ -1249,7 +1299,7 @@ class Gen:
             return N('let', False, name, None, e)
         if c == 'call':
             f = self.pick(fns)
-            v.init = True
+            v.init, v.dmoved = True, False      # moved below, as an argument
             args = []
             used = False
             cc = self.operand()
@@ -1265,7 +1315,7 @@ class Gen:
                     ps = f.params[1:]
             for _, _, pt in ps:
                 if not used and pt == v.ty and v.init:
-                    v.init = False
+                    self.move_var(v)
                     used = True
                     args.append(N('place', N('var', v.name)))
                 else:
@@ -1338,7 +1388,7 @@ class Gen:
                      and (v.mut or not any(v in f.L for f in outer))]
             if cands and self.chance(0.3):
                 v = self.pick(cands)
-                v.init = False
+                self.move_var(v)
                 name = self.new_name(shadow_ok=False)
                 stmts.append(N('let', False, name, None, N('place', N('var', v.name))))
                 self.stats['move_in_loop'] += bool(self.frames)
@@ -1359,12 +1409,12 @@ class Gen:
         one of them cannot be assigned."""
         out = []
         for v in fr.L:
-            if v.init:
+            if (not v.dmoved) if self.dead else v.init:
                 continue
             if not v.mut or v.frozen or self.find(v.name) is not v:
                 return None
             out.append(N('expr', N('assign', N('var', v.name), self.fresh_value(v.ty)), True))
-            v.init = True
+            self.assign_var(v)
             self.stats['reassign_moved'] += 1
         return out
 
@@ -1516,11 +1566,11 @@ class Gen:
                   frozen=(), locked=()):
         """Generate the loop statement itself, with the move bookkeeping."""
         entry = self.snapshot()
-        L = [v for v in self.env if v.init]
+        L = [v for v in self.env if (not v.dmoved if self.dead else v.init)]
         # some variables are left out of L on purpose: the body assigns them before use
         out = []
         for v in L:
-            if not is_copy(v.ty) and v.mut and not v.frozen and not v.counter and self.chance(0.1) \
+            if not is_copy(v.ty) and v.mut and v.init and not v.frozen and not v.counter and self.chance(0.1) \
                     and self.find(v.name) is v and v not in frozen:
                 out.append(v)
         L = [v for v in L if v not in out]
@@ -1561,11 +1611,11 @@ class Gen:
                 b.stmts.append(st)
         for v in locked:
             v.locked = False
-        if not self.dead:
-            fix = self.reinit_stmts(fr)
-            if fix is None:
-                raise AssertionError('a variable the loop needs cannot be assigned again')
-            b.stmts += fix
+        # also in dead code: the spec checks it (milestone-2.md item 7)
+        fix = self.reinit_stmts(fr)
+        if fix is None:
+            raise AssertionError('a variable the loop needs cannot be assigned again')
+        b.stmts += fix
         self.record_hole(b)
         del self.env[mark:]
         for v in frozen:
@@ -1577,18 +1627,14 @@ class Gen:
         exits = list(fr.breaks)
         if kind in ('while', 'for_body', 'whilelet', 'loop'):
             # the round starts with L
-            ex = ([v in L for v in self.env[:len(entry[0])]], False)
-            exits.append(ex)
+            exits.append(self.round_start(entry, L))
         self.restore(entry)
-        live = [s for s in exits if not s[1]]
-        if not live:
-            self.dead = True
+        if exits:
+            self.join(exits)
+        else:
             for v in self.env:
                 v.init = v.init and v in L
-        else:
-            for i, v in enumerate(self.env):
-                v.init = all(s[0][i] for s in live if i < len(s[0]))
-            self.dead = entry[1]
+            self.diverge()
         if kind == 'loop':
             return N('expr', N('loop', b), False)
         if kind == 'while':
@@ -1670,7 +1716,7 @@ class Gen:
         vn, fts = en.variants[cons]
         name = self.counter_name('cur')
         pre = [N('let', True, name, en.self_ty() if self.chance(0.5) else None, self.list_value(en, d))]
-        cur = Var(name, en.self_ty(), True)
+        cur = Var(name, en.self_ty(), True, counter=True)
         self.env.append(cur)
         bs = []
         nxt = None
@@ -1693,29 +1739,30 @@ class Gen:
 
         def extra(b):
             # the pattern moves cur: bind the fields
-            cur.init = False
+            self.move_var(cur)
             for (m, x), ft in zip(bs, fts):
                 if x is not None:
-                    self.env.append(Var(x, ft, m))
+                    self.env.append(Var(x, ft, m, counter=(x == nxt)))
             nv = self.find(nxt)
             if advance_first:
                 b.stmts.append(N('expr', N('assign', N('var', name), N('place', N('deref', N('var', nxt)))), True))
-                cur.init = True
-                nv.init = False
+                self.assign_var(cur)
+                self.move_var(nv)
                 cur.frozen = True
             else:
                 nv.locked = True
                 cur.frozen = True
-                self._pending_advance = (name, nxt)
-        self._pending_advance = None
+                adv.append((name, nxt))
+        adv = []
         fr_cont = advance_first
-        loop = self.loop_body_wl(d, pat, N('place', N('var', name)), extra, fr_cont, acc, cur)
+        loop = self.loop_body_wl(d, pat, N('place', N('var', name)), extra, fr_cont, acc, cur, adv)
         self.env.remove(cur)
         return N('expr', N('block', Block(pre + [loop])), False)
 
-    def loop_body_wl(self, d, pat, scrut, extra, cont_ok, acc, cur):
+    def loop_body_wl(self, d, pat, scrut, extra, cont_ok, acc, cur, adv=()):
+        """adv: filled by extra() with (cur, next) if the body ends with `cur = *next`."""
         entry = self.snapshot()
-        L = [v for v in self.env if v.init]
+        L = [v for v in self.env if (not v.dmoved if self.dead else v.init)]
         fr = Frame('whilelet', L, MAX_ROUNDS * 3)
         fr.cont_ok = cont_ok
         saved_ctl = self.save_ctl()
@@ -1735,16 +1782,14 @@ class Gen:
             st = self.exit_stmt(d - 1)
             if st is not None:
                 b.stmts.append(st)
-        if self._pending_advance is not None and not self.dead:
-            name, nxt = self._pending_advance
+        for name, nxt in adv:
             nv = self.find(nxt)
+            assert nv is not None and nv.init and not nv.dmoved
             nv.locked = False
             b.stmts.append(N('expr', N('assign', N('var', name), N('place', N('deref', N('var', nxt)))), True))
-            cur.init = True
-        if self._pending_advance is not None:
-            self.find(self._pending_advance[1]).locked = False
-        self._pending_advance = None
-        if not self.dead:
+            self.assign_var(cur)
+            self.move_var(nv)
+        if True:
             fix = self.reinit_stmts(fr)
             if fix is None:
                 raise AssertionError('a variable the loop needs cannot be assigned again')
@@ -1755,11 +1800,9 @@ class Gen:
         self.frames.pop()
         self.mult = old_mult
         self.set_ctl(saved_ctl)
-        exits = list(fr.breaks) + [([v in L for v in self.env[:len(entry[0])]], False)]
+        exits = list(fr.breaks) + [self.round_start(entry, L)]
         self.restore(entry)
-        live = [s for s in exits if not s[1]]
-        for i, v in enumerate(self.env):
-            v.init = all(s[0][i] for s in live if i < len(s[0]))
+        self.join(exits)
         return N('expr', N('whilelet', pat, scrut, b), False)
 
     def while_let_count(self, d, acc):
@@ -1805,7 +1848,6 @@ class Gen:
                 if x is not None:
                     self.env.append(Var(x, ft, m))
             b.stmts.append(N('expr', N('opassign', '+', N('var', ct), N('int', False, 1, None)), True))
-        self._pending_advance = None
         loop = self.loop_body_wl(d, pat, scrut, extra, True, acc, cv)
         self.env.remove(cv)
         return N('expr', N('block', Block(pre + [loop])), False)
@@ -1824,18 +1866,18 @@ class Gen:
         n = self.rng.randint(0, 3)
         nil = en.base_variants()[0]
         cons = [k for k in range(len(en.variants)) if en.recursive(k)][0]
-        e = N('variant', en.name, en.variants[nil][0], [self.fresh_value(ft) for ft in en.variants[nil][1]])
+        vn, fts = en.variants[cons]
+        # generated in the order they run: the outermost cell first
+        cells = []
+        cc = self.operand()
         for _ in range(n):
-            vn, fts = en.variants[cons]
-            args = []
-            cc = self.operand()
-            for ft in fts:
-                if mentions(ft, en.name):
-                    args.append(N('box', e))
-                else:
-                    args.append(self.expr(ft, True, min(d, 1)))
-            self.set_ctl(cc)
-            e = N('variant', en.name, vn, args)
+            cells.append([None if mentions(ft, en.name) else self.expr(ft, True, min(d, 1)) for ft in fts])
+        self.set_ctl(cc)
+        e = N('variant', en.name, en.variants[nil][0], [self.fresh_value(ft) for ft in en.variants[nil][1]])
+        if mentions(fts[0], en.name):
+            cells.reverse()     # `Cons(Box::new(rest), x)` runs the innermost cell first
+        for args in reversed(cells):
+            e = N('variant', en.name, vn, [N('box', e) if a is None else a for a in args])
         return e
 
     # ------------------------------------------------------------- items
@@ -2106,6 +2148,8 @@ class Gen:
         vn, fts = en.variants[cons]
         args = []
         cc = self.operand()
+        self.env[-2].init = False       # `l` is moved by `Box::new(l)`
+        self.env[-2].frozen = True
         for ft in fts:
             if mentions(ft, en.name):
                 args.append(N('box', N('place', N('var', lv))))
