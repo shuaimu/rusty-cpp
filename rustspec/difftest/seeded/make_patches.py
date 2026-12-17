@@ -25,11 +25,20 @@ CORE = 'RustSpec/Spec/Core.lean'
 BASIC = 'RustSpec/Spec/Basic.lean'
 LOWER = 'RustSpec/Impl/LowerDrops.lean'
 FLATTEN = 'RustSpec/Impl/Flatten.lean'
+ELAB = 'RustSpec/Impl/Elab.lean'
+SPEC_ELAB = 'RustSpec/Spec/Elab.lean'
 
 EVAL_BIN = """  | .bin op a b => do
-      let v ← eval H a
-      let w ← eval H b
+      let v ← M.noExit (eval H a)
+      let w ← M.noExit (eval H b)
       evalBin op v w"""
+
+EVAL_ARGS = """def evalArgs (H : Handlers) : Args → M Env (List Val)
+  | .nil => pure []
+  | .cons e rest => do
+      let v ← M.noExit (eval H e)
+      let vs ← evalArgs H rest
+      pure (v :: vs)"""
 
 BUGS = [
     ('assign_drop_first', CORE, 'core', '`p = e` drops the old value of p before evaluating e', [
@@ -75,8 +84,8 @@ def storeNew (p : Place) (v : Val) : M Env Unit := do
     ]),
     ('right_operand_first', CORE, 'core', 'the right operand of a binary operator is evaluated first', [
         (EVAL_BIN, """  | .bin op a b => do
-      let w ← eval H b
-      let v ← eval H a
+      let w ← M.noExit (eval H b)
+      let v ← M.noExit (eval H a)
       evalBin op v w"""),
     ]),
     ('args_right_to_left', CORE, 'core', 'call arguments are evaluated right to left', [
@@ -84,58 +93,24 @@ def storeNew (p : Place) (v : Val) : M Env Unit := do
       let vs ← evalArgs H args""",
          """  | .call f args => do
       let vs ← evalArgsRev H args"""),
-        ("""def evalArgs (H : Handlers) : Args → M Env (List Val)
-  | .nil => pure []
-  | .cons e rest => do
-      let v ← eval H e
-      let vs ← evalArgs H rest
-      pure (v :: vs)
-end""",
-         """def evalArgs (H : Handlers) : Args → M Env (List Val)
-  | .nil => pure []
-  | .cons e rest => do
-      let v ← eval H e
-      let vs ← evalArgs H rest
-      pure (v :: vs)
+        (EVAL_ARGS, EVAL_ARGS + """
 def evalArgsRev (H : Handlers) : Args → M Env (List Val)
   | .nil => pure []
   | .cons e rest => do
       let vs ← evalArgsRev H rest
-      let v ← eval H e
-      pure (v :: vs)
-end"""),
+      let v ← M.noExit (eval H e)
+      pure (v :: vs)"""),
     ]),
     ('fields_decl_order', CORE, 'core', 'struct literal fields are evaluated in declaration order', [
-        ("""  | .mkStruct sid order args => do buildStruct sid order (← evalArgs H args)
-  | .boxNew e => do pure (.box (← eval H e))
-  | .call f args => do
-      let vs ← evalArgs H args
-      M.lift (H.call f vs)""",
+        ("""  | .mkStruct sid order args => do buildStruct sid order (← evalArgs H args)""",
          """  | .mkStruct sid order args => do
       let fs ← (List.range order.length).mapM fun i => evalNth H args (order.idxOf i)
-      pure (.struct sid fs)
-  | .boxNew e => do pure (.box (← eval H e))
-  | .call f args => do
-      let vs ← evalArgs H args
-      M.lift (H.call f vs)"""),
-        ("""def evalArgs (H : Handlers) : Args → M Env (List Val)
-  | .nil => pure []
-  | .cons e rest => do
-      let v ← eval H e
-      let vs ← evalArgs H rest
-      pure (v :: vs)
-end""",
-         """def evalArgs (H : Handlers) : Args → M Env (List Val)
-  | .nil => pure []
-  | .cons e rest => do
-      let v ← eval H e
-      let vs ← evalArgs H rest
-      pure (v :: vs)
+      pure (.struct sid fs)"""),
+        (EVAL_ARGS, EVAL_ARGS + """
 def evalNth (H : Handlers) : Args → Nat → M Env Val
   | .nil, _ => M.stuck
-  | .cons e _, 0 => eval H e
-  | .cons _ rest, n + 1 => evalNth H rest n
-end"""),
+  | .cons e _, 0 => M.noExit (eval H e)
+  | .cons _ rest, n + 1 => evalNth H rest n"""),
     ]),
     ('vars_decl_order', CORE, 'core', 'the variables of a block are dropped first to last', [
         ("""mutual
@@ -151,27 +126,14 @@ mutual
 partial def eval (H : Handlers) : Expr → M Env Val"""),
         ("""  | .letE x _ init body => do
       declare x (← eval H init)
-      let r ← eval H body
-      endScope H x
-      pure r""",
+      M.ensure (eval H body) (endScope H x)""",
          """  | .letE x _ init body => do
       declare x (← eval H init)
       evalSpine H [x] body"""),
-        ("""def evalArgs (H : Handlers) : Args → M Env (List Val)
-  | .nil => pure []
-  | .cons e rest => do
-      let v ← eval H e
-      let vs ← evalArgs H rest
-      pure (v :: vs)
-end""",
-         """partial def evalArgs (H : Handlers) : Args → M Env (List Val)
-  | .nil => pure []
-  | .cons e rest => do
-      let v ← eval H e
-      let vs ← evalArgs H rest
-      pure (v :: vs)
+        (EVAL_ARGS, "partial " + EVAL_ARGS + """
 /-- Seeded bug: run the rest of a block, then drop its variables in the order
-they were declared. -/
+they were declared. (An early exit out of an initializer or a statement of the
+block then leaks the variables declared before it.) -/
 partial def evalSpine (H : Handlers) (xs : List Nat) : Expr → M Env Val
   | .letE x _ init body => do
       declare x (← eval H init)
@@ -180,11 +142,8 @@ partial def evalSpine (H : Handlers) (xs : List Nat) : Expr → M Env Val
       let v ← eval H a
       M.lift (H.drop v)
       evalSpine H xs b
-  | e => do
-      let r ← eval H e
-      endScopes H xs
-      pure r
-end"""),
+  | e => M.ensure (eval H e) (endScopes H xs)"""),
+        ("""def evalArms (H : Handlers)""", """partial def evalArms (H : Handlers)"""),
     ]),
     ('and_no_short_circuit', CORE, 'core', '`&&` always evaluates its right side', [
         ("""  | .ite c t e => do
@@ -271,22 +230,17 @@ end"""),
          """  | .neg, .int t i => if t.signed then pure (.int t (-i)) else M.stuck"""),
     ]),
     ('lower_forgets_param_drop', LOWER, 'drops,flat', 'the drop lowering forgets to drop the first parameter', [
-        ("""def dropParams : Nat → Drops.Expr
-  | 0 => .unit
-  | n + 1 => .seq (dropIfLive n) (dropParams n)""",
-         """def dropParams : Nat → Drops.Expr
-  | 0 => .unit
-  | 1 => .unit
-  | n + 1 => .seq (dropIfLive n) (dropParams n)"""),
+        ("""      (dropVars (params d.params.length)))""",
+         """      (dropVars (params d.params.length).dropLast))"""),
     ]),
     ('lower_forgets_scope_drop', LOWER, 'drops,flat', 'the drop lowering forgets the drop at the end of a `let` scope', [
-        ("""      .letE x (lowerE init) (.seq (.setFlag x true) (.after (lowerE body) (dropIfLive x)))""",
-         """      .letE x (lowerE init) (.seq (.setFlag x true) (.after (lowerE body) .unit))"""),
+        ("""(.seq (.setFlag x true) (.after (lowerE self (x :: brk) (x :: ret) body) (dropIfLive x)))""",
+         """(.seq (.setFlag x true) (.after (lowerE self (x :: brk) (x :: ret) body) .unit))"""),
     ]),
     ('lower_forgets_field_assign_drop', LOWER, 'drops,flat',
      'the drop lowering forgets to drop the old value of an assigned field', [
-        ("""      .store ⟨x, pr :: ps⟩ (.after (lowerE e) (.drop ⟨x, pr :: ps⟩))""",
-         """      .store ⟨x, pr :: ps⟩ (lowerE e)"""),
+        ("""      .store ⟨x, pr :: ps⟩ (.after (lowerE self brk ret e) (.drop ⟨x, pr :: ps⟩))""",
+         """      .store ⟨x, pr :: ps⟩ (lowerE self brk ret e)"""),
     ]),
     ('flatten_forgets_discard', FLATTEN, 'flat',
      'the flattener forgets to drop the value of a statement `e;`', [
@@ -294,6 +248,49 @@ end"""),
       .seq (expr e k (k + 1)) (.seq (.drop ⟨k, []⟩) (unitTo dst))""",
          """  | .discard e, dst, k =>
       .seq (expr e k (k + 1)) (unitTo dst)"""),
+    ]),
+    # ---- milestone 2: enums, match, loops, early exits, compound assignment
+    ('arm_vars_first_to_last', CORE, 'core', 'the variables of a match arm are dropped first to last', [
+        ("""  | (_, x) :: bs => do closeArm endVar bs; endVar x""",
+         """  | (_, x) :: bs => do endVar x; closeArm endVar bs"""),
+    ]),
+    ('continue_is_break', CORE, 'core', '`continue` leaves the loop like `break`', [
+        ("""  | .cont => M.exit .cont""",
+         """  | .cont => M.exit .brk"""),
+    ]),
+    ('exit_skips_scope_end', CORE, 'core',
+     '`break`, `continue` and `return` do not end the scopes they leave', [
+        ("""      M.ensure (eval H body) (endScope H x)""",
+         """      let v ← eval H body
+      endScope H x
+      pure v"""),
+    ]),
+    ('op_assign_target_first', ELAB, 'core,drops,flat',
+     '`p += e` reads p before evaluating e (the elaborator)', [
+        ("""            some (.letE Δ.length (.int t) c
+              (.assign p (.bin op (.copy p) (.copy ⟨Δ.length, []⟩))), .unit)""",
+         """            some (.assign p (.bin op (.copy p) c), .unit)"""),
+    ]),
+    ('for_end_inclusive', SPEC_ELAB, 'core,drops,flat', '`for x in a..b` runs for `x = b` too', [
+        ("""    .ite (.bin .lt (.copy ⟨i, []⟩) (.copy ⟨e, []⟩))""",
+         """    .ite (.bin .le (.copy ⟨i, []⟩) (.copy ⟨e, []⟩))"""),
+    ]),
+    ('lower_break_forgets_drops', LOWER, 'drops,flat',
+     '`break` does not drop the variables of the loop body it leaves (the drop lowering)', [
+        ("""  | .brk => .seq (dropVars brk) .brk""",
+         """  | .brk => .brk"""),
+    ]),
+    ('lower_return_forgets_drops', LOWER, 'drops,flat',
+     '`return` does not drop the variables it leaves (the drop lowering)', [
+        ("""      if self then .ret (.seq (.discard (.after (lowerE self brk ret e) (dropVars ret))) (.move 0))
+      else .ret (.after (lowerE self brk ret e) (dropVars ret))""",
+         """      if self then .ret (.seq (.discard (lowerE self brk ret e)) (.move 0))
+      else .ret (lowerE self brk ret e)"""),
+    ]),
+    ('flatten_arm_value_lost', FLATTEN, 'flat',
+     'the flattener stores the value of a variant arm in a temporary instead of the destination', [
+        ("""      .cons v moves bs (.seq (expr body dst k) (deads bs)) (arms rest dst k)""",
+         """      .cons v moves bs (.seq (expr body k (k + 1)) (deads bs)) (arms rest dst k)"""),
     ]),
 ]
 

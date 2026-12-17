@@ -4,25 +4,25 @@ Levels: core
 
 --- a/RustSpec/Spec/Core.lean
 +++ b/RustSpec/Spec/Core.lean
-@@ -115,7 +115,7 @@
-   | .mkStruct sid order args => do buildStruct sid order (← evalArgs H args)
+@@ -183,7 +183,7 @@
    | .boxNew e => do pure (.box (← eval H e))
+   | .unbox e => do unbox (← eval H e)
    | .call f args => do
 -      let vs ← evalArgs H args
 +      let vs ← evalArgsRev H args
        M.lift (H.call f vs)
    | .ite c t e => do
        match ← eval H c with
-@@ -143,6 +143,12 @@
-   | .cons e rest => do
-       let v ← eval H e
+@@ -220,6 +220,12 @@
+       let v ← M.noExit (eval H e)
        let vs ← evalArgs H rest
-+      pure (v :: vs)
+       pure (v :: vs)
 +def evalArgsRev (H : Handlers) : Args → M Env (List Val)
 +  | .nil => pure []
 +  | .cons e rest => do
 +      let vs ← evalArgsRev H rest
-+      let v ← eval H e
-       pure (v :: vs)
- end
- 
++      let v ← M.noExit (eval H e)
++      pure (v :: vs)
+ /-- Run the first arm that fits variant `k` with fields `fs`, found in place `p`. -/
+ def evalArms (H : Handlers) (p : Place) (k : Nat) (fs : List Val) : Arms → M Env Val
+   | .nil => M.stuck

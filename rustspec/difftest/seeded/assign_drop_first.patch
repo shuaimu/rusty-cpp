@@ -4,7 +4,7 @@ Levels: core
 
 --- a/RustSpec/Spec/Core.lean
 +++ b/RustSpec/Spec/Core.lean
-@@ -84,6 +84,23 @@
+@@ -106,6 +106,23 @@
    | .moved => M.put (ρ.set x .absent)
    | .absent => M.stuck
  
@@ -28,7 +28,7 @@ Levels: core
  /-- `p = v`, with `v` already evaluated: drop what `p` holds, if anything, then
  store `v`. Assigning to a moved-out variable drops nothing. Such a variable can only
  be assigned as a whole, not one field of it. The drop cannot touch this function's
-@@ -132,8 +149,9 @@
+@@ -198,8 +215,9 @@
        M.lift (H.drop v)
        eval H b
    | .assign p e => do

@@ -4,7 +4,7 @@ Levels: core,drops,flat
 
 --- a/RustSpec/Spec/Basic.lean
 +++ b/RustSpec/Spec/Basic.lean
-@@ -176,7 +176,7 @@
+@@ -230,7 +230,7 @@
    if t.inRange i then pure (.int t i) else M.panic
  
  def evalUn : UnOp → Val → M σ Val

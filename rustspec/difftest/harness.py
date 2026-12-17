@@ -480,6 +480,9 @@ def main(argv=None):
     ap.add_argument('--max-shrink', type=int, default=6, help='failures to shrink')
     ap.add_argument('--stop-after', type=int, default=0, help='stop after this many failures')
     ap.add_argument('--failures', default=os.path.join(HERE, 'failures'))
+    ap.add_argument('--save-one-sided', metavar='DIR',
+                    help='save the mutants that rustc accepts and rustspec rejects, to check by hand '
+                         'that each is a documented restriction')
     ap.add_argument('--max-rustc-reject', type=float, default=0.01,
                     help='largest allowed share of generated programs rustc rejects')
     ap.add_argument('--timeout-rustc', type=float, default=120)
@@ -549,6 +552,16 @@ def main(argv=None):
                     stop.set()
     elapsed = time.time() - t0
 
+    if a.save_one_sided:
+        os.makedirs(a.save_one_sided, exist_ok=True)
+        for c in done:
+            if (c.kind == 'broken' and c.ref is not None and c.ours
+                    and all(o.status == 'reject' for o in c.ours.values())):
+                o = next(iter(c.ours.values()))
+                with open(os.path.join(a.save_one_sided, '%s-%s.rs' % (c.info.get('mutation', '?'), c.name)), 'w') as f:
+                    f.write('// mutation %s; rustc accepts; %s\n' % (
+                        c.info.get('mutation', '?'), ' '.join((o.err or '').split())[:200]))
+                    f.write(c.src)
     failed = [c for c in done if c.fails]
     # shrink and save
     saved = []
@@ -613,10 +626,11 @@ def report(a, done, failed, elapsed, saved):
                   '%d run a Drop impl (%.0f%%); %d lines of output in all' % (
                       len(panics), pc(panics), len(condm), pc(condm), len(drops), pc(drops), lines))
             print('             binary overflowed its stack (exit 134 too, never counted as a panic): %d' % len(sov))
-            keys = ['shadow', 'reassign_moved', 'reassign_live', 'field_assign', 'deref_assign', 'drop_change',
-                    'recursion', 'moved_out_of_block', 'fields_out_of_order', 'droppable_args', 'div', 'edge']
-            print('             programs with: ' + ', '.join(
-                '%s %d' % (k, sum(1 for c in cmp_ if c.info.get(k))) for k in keys))
+            keys = list(gen.Gen(0).stats) + ['edge']
+            parts = ['%s %d%%' % (k, round(pc([c for c in cmp_ if c.info.get(k)]))) for k in keys]
+            print('             programs with (share of the compared):')
+            for i in range(0, len(parts), 8):
+                print('               ' + ', '.join(parts[i:i + 8]))
         if rej:
             print('             rejected by rustc: ' + ' '.join(c.name for c in rej[:20]))
             for c in rej[:3]:

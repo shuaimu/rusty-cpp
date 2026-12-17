@@ -1,0 +1,15 @@
+Bug: `continue` leaves the loop like `break`
+Knob: continue_is_break
+Levels: core
+
+--- a/RustSpec/Spec/Core.lean
++++ b/RustSpec/Spec/Core.lean
+@@ -211,7 +211,7 @@
+       M.rounds (do expectUnit (← eval H body)) H.rounds
+       pure .unit
+   | .brk => M.exit .brk
+-  | .cont => M.exit .cont
++  | .cont => M.exit .brk
+   | .ret e => do M.exit (.ret (← eval H e))
+   | .coerce _ e => do let _ ← eval H e; M.stuck
+ def evalArgs (H : Handlers) : Args → M Env (List Val)

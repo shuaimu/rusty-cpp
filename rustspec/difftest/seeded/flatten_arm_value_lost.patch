@@ -1,0 +1,15 @@
+Bug: the flattener stores the value of a variant arm in a temporary instead of the destination
+Knob: flatten_arm_value_lost
+Levels: flat
+
+--- a/RustSpec/Impl/Flatten.lean
++++ b/RustSpec/Impl/Flatten.lean
+@@ -153,7 +153,7 @@
+   | .nil, _, _ => .nil
+   | .wild body, dst, k => .wild (expr body dst k)
+   | .cons v moves bs body rest, dst, k =>
+-      .cons v moves bs (.seq (expr body dst k) (deads bs)) (arms rest dst k)
++      .cons v moves bs (.seq (expr body k (k + 1)) (deads bs)) (arms rest dst k)
+ termination_by structural as => as
+ end
+ 

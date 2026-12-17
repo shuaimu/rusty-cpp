@@ -4,9 +4,9 @@ Levels: core
 
 --- a/RustSpec/Spec/Core.lean
 +++ b/RustSpec/Spec/Core.lean
-@@ -100,8 +100,15 @@
-     | none => M.stuck
-   | _, _ => M.stuck
+@@ -166,8 +166,15 @@
+ `break`, `continue` and `return` leave through `M.ensure`, which ends the scopes on the
+ way. They may not leave an operand, an argument or a field initializer (`M.noExit`). -/
  
 +instance : Inhabited (M σ α) := ⟨fun _ _ => .stuck⟩
 +
@@ -21,30 +21,29 @@ Levels: core
    | .int t i => pure (.int t i)
    | .bool b => pure (.bool b)
    | .unit => pure .unit
-@@ -124,9 +131,7 @@
+@@ -192,7 +199,7 @@
        | _ => M.stuck
    | .letE x _ init body => do
        declare x (← eval H init)
--      let r ← eval H body
--      endScope H x
--      pure r
+-      M.ensure (eval H body) (endScope H x)
 +      evalSpine H [x] body
    | .seq a b => do
        let v ← eval H a
        M.lift (H.drop v)
-@@ -138,12 +143,26 @@
-   | .print e => do
-       printVal (← eval H e)
-       pure .unit
+@@ -214,14 +221,26 @@
+   | .cont => M.exit .cont
+   | .ret e => do M.exit (.ret (← eval H e))
+   | .coerce _ e => do let _ ← eval H e; M.stuck
 -def evalArgs (H : Handlers) : Args → M Env (List Val)
 +partial def evalArgs (H : Handlers) : Args → M Env (List Val)
    | .nil => pure []
    | .cons e rest => do
-       let v ← eval H e
+       let v ← M.noExit (eval H e)
        let vs ← evalArgs H rest
        pure (v :: vs)
 +/-- Seeded bug: run the rest of a block, then drop its variables in the order
-+they were declared. -/
++they were declared. (An early exit out of an initializer or a statement of the
++block then leaks the variables declared before it.) -/
 +partial def evalSpine (H : Handlers) (xs : List Nat) : Expr → M Env Val
 +  | .letE x _ init body => do
 +      declare x (← eval H init)
@@ -53,10 +52,10 @@ Levels: core
 +      let v ← eval H a
 +      M.lift (H.drop v)
 +      evalSpine H xs b
-+  | e => do
-+      let r ← eval H e
-+      endScopes H xs
-+      pure r
- end
- 
- /-- Drop the parameters, last one first. -/
++  | e => M.ensure (eval H e) (endScopes H xs)
+ /-- Run the first arm that fits variant `k` with fields `fs`, found in place `p`. -/
+-def evalArms (H : Handlers) (p : Place) (k : Nat) (fs : List Val) : Arms → M Env Val
++partial def evalArms (H : Handlers) (p : Place) (k : Nat) (fs : List Val) : Arms → M Env Val
+   | .nil => M.stuck
+   | .wild body => eval H body
+   | .cons k' moves bs body rest =>

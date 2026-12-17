@@ -1,0 +1,15 @@
+Bug: the variables of a match arm are dropped first to last
+Knob: arm_vars_first_to_last
+Levels: core
+
+--- a/RustSpec/Spec/Core.lean
++++ b/RustSpec/Spec/Core.lean
+@@ -159,7 +159,7 @@
+ /-- End an arm: its variables are dropped, the last one first. -/
+ def closeArm (endVar : Nat → M Env Unit) : Binds → M Env Unit
+   | [] => pure ()
+-  | (_, x) :: bs => do closeArm endVar bs; endVar x
++  | (_, x) :: bs => do endVar x; closeArm endVar bs
+ 
+ /-! ### Expressions
+ 

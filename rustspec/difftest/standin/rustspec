@@ -45,6 +45,9 @@ def main(argv):
         return 4
     with open(path) as f:
         src = f.read()
+    b = os.environ.get('RUSTSPEC_STANDIN_BUG', '')
+    if b in specmodel.BUGS and specmodel.BUGS[b] == 'Elab' and level in specmodel.bug_levels(b):
+        specmodel.ELAB_BUGS.add(b)
     try:
         P = specmodel.compile_source(src)
     except specmodel.Reject as ex:

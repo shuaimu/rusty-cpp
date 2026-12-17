@@ -1,0 +1,15 @@
+Bug: `for x in a..b` runs for `x = b` too
+Knob: for_end_inclusive
+Levels: core,drops,flat
+
+--- a/RustSpec/Spec/Elab.lean
++++ b/RustSpec/Spec/Elab.lean
+@@ -305,7 +305,7 @@
+ since it is below the end. -/
+ def forLoop (n i e : Nat) (t : IntTy) (c₁ c₂ body : Core.Expr) : Core.Expr :=
+   .letE n (.int t) c₁ <| .letE (n + 1) (.int t) c₂ <| .loop true <|
+-    .ite (.bin .lt (.copy ⟨i, []⟩) (.copy ⟨e, []⟩))
++    .ite (.bin .le (.copy ⟨i, []⟩) (.copy ⟨e, []⟩))
+       (.letE (n + 2) (.int t) (.copy ⟨i, []⟩) <|
+         .seq (.assign ⟨i, []⟩ (.bin .add (.copy ⟨i, []⟩) (.int t 1))) body)
+       (.coerce .unit .brk)
