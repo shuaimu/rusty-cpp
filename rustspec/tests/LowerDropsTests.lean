@@ -271,6 +271,8 @@ def walk : FnDef := ⟨[.enum 2], iT,
 def idf : FnDef := ⟨[tS], tS, .move 0⟩
 -- fn 6 stray() { let s = S{60}; let p = P{63}; break }   (ill-typed)
 def stray : FnDef := ⟨[], .unit, .letE 0 tS (sS 60) (.letE 1 (.struct 3) (mk 3 63) brkE)⟩
+-- fn 8 stray2(a: S, p: P) { let s = S{80}; break }   (ill-typed)
+def stray2 : FnDef := ⟨[tS, .struct 3], .unit, .letE 2 tS (sS 80) brkE⟩
 -- fn 7 g7(e: E, s: S) -> i32 { match e { A(t) => { if t.a > 3 { return t.a } t.a }, B(n) => n, C => { consume(s); return 0 } } }
 def g7 : FnDef := ⟨[.enum 0, tS], iT,
   .matchE (v 0) (.cons 0 true [(0, 2)] (seqs [ifE (gtE (cf 2) (i 3)) (retE (cf 2)), cf 2])
@@ -278,7 +280,7 @@ def g7 : FnDef := ⟨[.enum 0, tS], iT,
     (.cons 2 false [] (seqs [.call 1 (a1 (.move 1)), retE (i 0)]) .nil)))⟩
 
 def prog (main : Expr) : Program :=
-  ⟨structsWith none, enums, [⟨[], .unit, main⟩, consume, f2, mkList, walk, idf, stray, g7], 0⟩
+  ⟨structsWith none, enums, [⟨[], .unit, main⟩, consume, f2, mkList, walk, idf, stray, g7, stray2], 0⟩
 
 /-- break and continue out of nested lets, with conditional moves; break in round `kb`. -/
 def t1 (kb : Int) : Program := prog <|
@@ -331,6 +333,10 @@ def t8 (bs : Binds) (viaRet : Bool) : Program := prog <|
     .loop true (.matchE (v 0) (.cons 0 true bs
       (seqs [.print (i 0), if viaRet then retE .unit else brkE]) (.wild brkE))),
     .print (i 9)])
+/-- Two bindings, the arm ends normally: the last one bound is dropped first. -/
+def t8n (bs : Binds) : Program := prog <|
+  .letE 0 (.enum 1) (.mkEnum 1 0 (a2 (sS 1) (sS 2))) (seqs [
+    .matchE (v 0) (.cons 0 true bs (.print (i 0)) (.wild .unit)), .print (i 9)])
 /-- Drop impls that return early, from loops and arms, and one that returns a value. -/
 def t9 : Program := prog <|
   .letE 0 (.struct 1) (mk 1 1) (.letE 1 (.struct 1) (mk 1 2) (.letE 2 (.struct 2) (mk 2 5)
@@ -352,6 +358,8 @@ drop panics first. -/
 def t12 (k : Int) : Program := prog <|
   .letE 0 (.struct 3) (mk 3 k) (.letE 1 tS (sS 1) brkE)
 def t12b : Program := prog <| .letE 0 (.struct 3) (mk 3 14) (.call 6 .nil)
+/-- The same in a function with parameters, which are dropped too. -/
+def t12c (k : Int) : Program := prog <| .call 8 (a2 (sS 81) (mk 3 k))
 /-- An exit out of an argument (ill-typed): stuck in Core, unless a drop panics first. -/
 def t13 (k : Int) : Program := prog <|
   .letE 0 tS (sS 1) (.call 1 (a1 (.letE 1 (.struct 3) (mk 3 k) (.coerce tS (.ret .unit)))))
@@ -411,8 +419,9 @@ def progs : List (String × Program) :=
    ("t6t", t6 true), ("t6f", t6 false), ("t7", t7),
    ("t8a", t8 [(0, 1), (1, 2)] false), ("t8b", t8 [(1, 1), (0, 2)] false),
    ("t8c", t8 [(0, 1), (1, 2)] true), ("t8d", t8 [(1, 1), (0, 2)] true),
+   ("t8e", t8n [(0, 1), (1, 2)]), ("t8f", t8n [(1, 1), (0, 2)]),
    ("t9", t9), ("t10_14", t10 14), ("t10_15", t10 15), ("t11", t11),
-   ("t12_7", t12 7), ("t12_8", t12 8), ("t12b", t12b), ("t13_7", t13 7), ("t13_8", t13 8),
+   ("t12_7", t12 7), ("t12_8", t12 8), ("t12b", t12b), ("t12c_14", t12c 14), ("t12c_8", t12c 8), ("t13_7", t13 7), ("t13_8", t13 8),
    ("t14", t14), ("t15", t15), ("t16", t16), ("t17", t17), ("t18", t18), ("t19", t19),
    ("t20a", t20 (.mkEnum 0 0 (a1 (sS 2)))), ("t20b", t20 (.mkEnum 0 0 (a1 (sS 5)))),
    ("t20c", t20 (.mkEnum 0 1 (a1 (i 3)))), ("t20d", t20 (.mkEnum 0 2 .nil)), ("t21", t21)]
@@ -534,6 +543,8 @@ structure Ctx where
   depth : Nat := 0
   /-- Values around this point, within one expression. -/
   vdepth : Nat := 0
+  /-- The counters of the loops around this point, innermost first. -/
+  counters : List Nat := []
 
 def Ctx.next (c : Ctx) : Nat := c.vars.length
 /-- Inside an argument or field initializer: no exit may leave it. -/
@@ -560,9 +571,9 @@ def litVal (k : K) : G Expr := do
     | 0 => pure (.mkEnum 0 0 (a1 (sS (← freshId))))
     | 1 => pure (.mkEnum 0 1 (a1 (i (← nat 5))))
     | _ => pure (.mkEnum 0 2 .nil)
-  | .two => match ← rand 3 with
-    | 0 => pure (.mkEnum 1 0 (a2 (sS (← freshId)) (sS (← freshId))))
-    | 1 => pure (.mkEnum 1 1 (a2 (i (← nat 5)) (sS (← freshId))))
+  | .two => match ← rand 4 with
+    | 0 | 1 => pure (.mkEnum 1 0 (a2 (sS (← freshId)) (sS (← freshId))))
+    | 2 => pure (.mkEnum 1 1 (a2 (i (← nat 5)) (sS (← freshId))))
     | _ => pure (.mkEnum 1 2 .nil)
   | .n => if ← chance 50 then pure (.mkStruct 4 [0, 1] (a2 (sS (← freshId)) (.boxNew (sS (← freshId)))))
           else pure (.mkStruct 4 [1, 0] (a2 (.boxNew (sS (← freshId))) (sS (← freshId))))
@@ -581,12 +592,14 @@ partial def genInt (c : Ctx) : G Expr := do
   | 9 => if ns.isEmpty then pure (i 4) else
       pure (.copy ⟨← pick ns, ← pick [[.field 0, .field 0], [.field 1, .deref, .field 0]]⟩)
   | 10 | 11 => pure (.bin (← pickOp [.add, .sub, .mul]) (← genInt c) (i ((← nat 3) + 1)))
-  | _ => if ← chance 10 then pure (add (i 2147483647) (← genInt c))
+  | _ => if ← chance 4 then pure (add (i 2147483647) (← genInt c))
          else pure (.bin .rem (← genInt c) (i 3))
 
 partial def genCond (c : Ctx) : G Expr := do
-  if ← chance 15 then pure (.bool (← chance 50))
-  else pure (.bin (← pickOp [.lt, .le, .eq, .ne, .gt, .ge]) (← genInt c) (i (← nat 5)))
+  if !c.counters.isEmpty && (← chance 50) then
+    pure (.bin (← pickOp [.lt, .le, .eq, .ne, .gt, .ge]) (cp (← pick c.counters)) (i ((← nat 3) + 1)))
+  else if ← chance 15 then pure (.bool (← chance 50))
+  else pure (.bin (← pickOp [.lt, .le, .eq, .ne, .gt, .ge]) (.bin .rem (← genInt c) (i 3)) (i (← nat 3)))
 
 mutual
 /-- `return` with a value of the function's result type. -/
@@ -631,9 +644,9 @@ partial def genCons (c : Ctx) (k : K) : G (Expr × List Nat) := do
     | 0 => do let (e, l) ← genVal c.barrier .s; pure (.mkEnum 0 0 (a1 e), l)
     | 1 => pure (.mkEnum 0 1 (a1 (← genInt c)), c.live)
     | _ => pure (.mkEnum 0 2 .nil, c.live)
-  | .two => match ← rand 3 with
-    | 0 => do let (args, l) ← genArgs c 0 [.s, .s]; pure (.mkEnum 1 0 args, l)
-    | 1 => do let (args, l) ← genArgs c 0 [.int, .s]; pure (.mkEnum 1 1 args, l)
+  | .two => match ← rand 4 with
+    | 0 | 1 => do let (args, l) ← genArgs c 0 [.s, .s]; pure (.mkEnum 1 0 args, l)
+    | 2 => do let (args, l) ← genArgs c 0 [.int, .s]; pure (.mkEnum 1 1 args, l)
     | _ => pure (.mkEnum 1 2 .nil, c.live)
   | .n => if ← chance 50 then do let (args, l) ← genArgs c 0 [.s, .box]; pure (.mkStruct 4 [0, 1] args, l)
           else do let (args, l) ← genArgs c 0 [.box, .s]; pure (.mkStruct 4 [1, 0] args, l)
@@ -642,32 +655,32 @@ partial def genCons (c : Ctx) (k : K) : G (Expr × List Nat) := do
 /-- A value of kind `k`, and what certainly holds a value afterwards. -/
 partial def genVal (c0 : Ctx) (k : K) : G (Expr × List Nat) := do
   let c := { c0 with vdepth := c0.vdepth + 1 }
-  let r ← rand 20
+  let r ← rand 40
   let mv := c.movable k
   if c.vdepth > 4 then
-    if r < 8 && !mv.isEmpty then do
+    if r < 16 && !mv.isEmpty then do
       let x ← pick mv
       pure (.move x, c.live.erase x)
     else pure (← litVal k, c.live)
-  else if r < 2 && c.canExit then do
+  else if r < 4 && c.canExit then do
     let cond ← genCond c
     let ex ← genExit c
     let (e, l) ← genVal c k
     pure (.ite cond (.coerce k.ty ex) e, l)
-  else if r < 6 && !mv.isEmpty then do
+  else if r < 14 && !mv.isEmpty then do
     let x ← pick mv
     pure (.move x, c.live.erase x)
-  else if r < 8 && k == .s && !(c.movable .box).isEmpty then do
+  else if r < 17 && k == .s && !(c.movable .box).isEmpty then do
     let b ← pick (c.movable .box)
     pure (.unbox (.move b), c.live.erase b)
-  else if r < 10 && (c.fns.any fun (_, _, rk) => rk == some k) then do
+  else if r < 21 && (c.fns.any fun (_, _, rk) => rk == some k) then do
     let (f, ps, _) ← pick (c.fns.filter fun (_, _, rk) => rk == some k)
     let (args, l) ← genArgs c (← get).ill ps
     pure (.call f args, l)
-  else if r < 12 && (← spend) then do
+  else if r < (if c.canExit then 23 else 22) && (← spend) then do
     let (e, l) ← genBlock c (some k)
     pure (e, l.getD c.live)
-  else if r < 13 && (← spend) then do
+  else if r < 25 && (← spend) then do
     let cond ← genCond c
     let (a, la) ← genVal c k
     let (b, lb) ← genVal c k
@@ -695,9 +708,9 @@ partial def genPathAssign (c : Ctx) : G (Expr × Option (List Nat)) := do
 /-- `let j = 0; loop { if j >= n { break } j += 1; body; <assign again> }`. -/
 partial def genLoop (c : Ctx) : G (Expr × Option (List Nat)) := do
   let j := c.next
-  let n ← nat 4
+  let n ← if ← chance 10 then pure 0 else do pure ((← nat 3) + 1)
   let c1 := { c with vars := (j, .int) :: c.vars, live := j :: c.live, pinned := j :: c.pinned,
-                     depth := c.depth + 1 }
+                     depth := c.depth + 1, counters := j :: c.counters }
   let L := c1.live
   modify fun st => { st with brks := none :: st.brks }
   let (body, lb) ← genBlock { c1 with loop := some L } none
@@ -796,18 +809,18 @@ partial def genStmt (c : Ctx) : G (Expr × Option (List Nat)) := do
   else if r < 52 then genBlock c none
   else if r < 62 && c.depth < 2 then genLoop c
   else if r < 74 then genMatch c
-  else if r < 88 && c.canExit then do
+  else if r < 90 && c.canExit then do
     let cond ← genCond c
     let (b, lb) ← genBlock c none
     let ex ← genExit { c with live := lb.getD c.live }
     pure (.ite cond (.seq b ex) .unit, some c.live)
-  else if r < 91 && c.canExit then do pure (← genExit c, none)
-  else if r < 94 && (← get).ill > 0 then genIll c
+  else if r < 93 && c.canExit then do pure (← genExit c, none)
+  else if r < 96 && (← get).ill > 0 then genIll c
   else pure (.print (← genInt c), some c.live)
 
 /-- A block of statements, ending with a value of kind `fin` (or `()`). -/
 partial def genBlock (c : Ctx) (fin : Option K) : G (Expr × Option (List Nat)) := do
-  if !(← spend) || (← chance 22) then
+  if !(← spend) || (← chance 12) then
     match fin with
     | none => pure (.unit, some c.live)
     | some k => do let (e, l) ← genVal c k; pure (e, some l)
@@ -838,8 +851,13 @@ def genFn (fns : List (Nat × List K × Option K)) : G (FnDef × List K × Optio
   let (body, _) ← genBlock c rk
   pure (⟨ps.map K.ty, (rk.map K.ty).getD .unit, body⟩, ps, rk)
 
+def litArgs : List K → G Args
+  | [] => pure .nil
+  | k :: ks => do pure (.cons (← litVal k) (← litArgs ks))
+
 /-- A random program: `Q`'s `Drop` impl, up to 3 helper functions (each calls only the ones
-before it), and `main`. -/
+before it), and `main`, which first calls each helper once, then often runs a loop, then a
+block. -/
 def genProg (seed : UInt64) (ill : Nat) : Program :=
   let act : G Program := do
     modify fun st => { st with budget := 12 }
@@ -853,9 +871,12 @@ def genProg (seed : UInt64) (ill : Nat) : Program :=
       let (d, ps, rk) ← genFn fns
       defs := defs ++ [d]
       fns := fns ++ [(idx + 1, ps, rk)]
+    let calls ← fns.mapM fun (f, ps, _) => do pure (Expr.call f (← litArgs ps))
     modify fun st => { st with budget := 45 }
-    let (mainBody, _) ← genBlock { vars := [], live := [], fns, kinds := allKinds } none
-    pure ⟨structsWith (some qImpl), enums, ⟨[], .unit, mainBody⟩ :: defs, 0⟩
+    let mc : Ctx := { vars := [], live := [], fns, kinds := allKinds }
+    let (pre, _) ← if ← chance 50 then genLoop mc else pure (.unit, some [])
+    let (mainBody, _) ← genBlock mc none
+    pure ⟨structsWith (some qImpl), enums, ⟨[], .unit, seqs (calls ++ [pre, mainBody])⟩ :: defs, 0⟩
   (act.run { seed := seed * 2654435761 + 12345, ill }).1
 
 /-! ### A lowering that forgets the drops before exits
@@ -902,6 +923,10 @@ structure Stats where
   progs : Nat := 0
   /-- (program, fuel) pairs where Core is not stuck: these are compared. -/
   runs : Nat := 0
+  /-- Of those: finished, panicked, ran out of fuel. -/
+  runsDone : Nat := 0
+  runsPanic : Nat := 0
+  runsTimeout : Nat := 0
   done15 : Nat := 0
   panic15 : Nat := 0
   timeout15 : Nat := 0
@@ -921,6 +946,10 @@ def run (seeds : List Nat) (ill : Nat) (verbose : Bool := false) : IO Stats := d
       let c := Core.run n P
       if c != .stuck then
         st := { st with runs := st.runs + 1 }
+        match c with
+        | .done _ => st := { st with runsDone := st.runsDone + 1 }
+        | .panic _ => st := { st with runsPanic := st.runsPanic + 1 }
+        | _ => st := { st with runsTimeout := st.runsTimeout + 1 }
         let d := Drops.run n D
         if d != c then
           st := { st with bad := st.bad + 1 }
@@ -938,14 +967,20 @@ def run (seeds : List Nat) (ill : Nat) (verbose : Bool := false) : IO Stats := d
 
 def report (name : String) (st : Stats) : IO Unit := do
   IO.println s!"{name}: {st.progs} programs; at fuel 15: {st.done15} done, {st.panic15} panic, \
-    {st.timeout15} timeout, {st.stuck15} stuck; {st.runs} (program, fuel) runs compared; \
+    {st.timeout15} timeout, {st.stuck15} stuck; {st.runs} (program, fuel) runs compared \
+    ({st.runsDone} done, {st.runsPanic} panic, {st.runsTimeout} timeout); \
     {st.exitSensitive} programs notice missing exit drops; mismatches: {st.bad}"
 
 end R
 
+/- Fails on a mismatch, and also when the random programs stop testing much: when more than
+a tenth of the well-scoped ones are stuck in Core at fuel 15, or fewer than two fifths would
+notice a lowering that forgets the drops before exits. -/
 #eval show IO Unit from do
   let a ← R.run (List.range 400) 0
   R.report "random, well-scoped" a
   let b ← R.run ((List.range 200).map (· + 100000)) 5
   R.report "random, 5% ill-typed" b
   if a.bad + b.bad > 0 then throw (IO.userError s!"{a.bad + b.bad} mismatches")
+  if a.stuck15 * 10 > a.progs then throw (IO.userError "too many random programs are stuck")
+  if a.exitSensitive * 5 < a.progs * 2 then throw (IO.userError "too few random programs leave scopes early")
